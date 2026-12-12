@@ -91,10 +91,23 @@ do_backup() {
   find "$dir" -maxdepth 1 -type f -exec chmod 600 -- {} + 2>/dev/null
   # Named cards about to be replaced by a bar without any (the fresh start
   # after a reboot): keep them where Restore can still find them.
+  local tmp
   if [[ -f $dir/latest.json ]] && has_labels <"$dir/latest.json" && ! has_labels <<<"$s"; then
-    cp -f -- "$dir/latest.json" "$dir/before-reset.json" || log "backup: couldn't keep the named cards aside"
+    # A checked copy first: without it the backup that still has the named
+    # cards is left alone rather than overwritten.
+    tmp=$(mktemp "$dir/.before-reset.XXXXXX") || { log "backup: couldn't keep the named cards aside; latest.json left as it is"; return 0; }
+    if ! cp -f -- "$dir/latest.json" "$tmp" || ! cmp -s -- "$dir/latest.json" "$tmp" || ! mv -f -- "$tmp" "$dir/before-reset.json"; then
+      rm -f -- "${tmp:?}"
+      log "backup: couldn't keep the named cards aside; latest.json left as it is"
+      return 0
+    fi
   fi
-  printf '%s\n' "$s" >"$dir/latest.json.tmp" && mv -f -- "$dir/latest.json.tmp" "$dir/latest.json"
+  tmp=$(mktemp "$dir/.latest.XXXXXX") || { log "backup: no temporary file in $dir"; return 0; }
+  if ! printf '%s\n' "$s" >"$tmp" || ! mv -f -- "$tmp" "$dir/latest.json"; then
+    rm -f -- "${tmp:?}"
+    log "backup: latest.json couldn't be written"
+    return 0
+  fi
   # The daily copy only takes customised states, so a wiped entry that
   # still gets written to can't push the last good copy out.
   if rich <<<"$s"; then
@@ -115,7 +128,7 @@ do_export() {
 # Known keys only, each checked for type, from a settings object on stdin.
 # JSON-text keys are stored as text, the way the widget writes them.
 clean_settings() {
-  jq -c --argjson known "$known" '
+  jq -c --argjson known "${allow:-$known}" '
     to_entries | map(select(.key as $k | $known | has($k)) | . as $e | $known[$e.key] as $t
       | if $t == "json" then
           (.value | if type == "string" then (try fromjson catch null) else . end) as $v
@@ -134,19 +147,31 @@ clean_settings() {
 # too, so the entry ends up exactly as the object says (undo).
 # Prints how many settings were written.
 write_settings() {
-  local tmp vals n replace=false
+  local tmp vals n replace=false target
   [[ ${1:-} == replace ]] && replace=true
   [[ -n $(entry) ]] || { echo "Add HUD Workspaces to the bar first" >&2; return 1; }
-  vals=$(mktemp "${cfg%/*}/.hud-settings.XXXXXX") || return 1
-  tmp=$(mktemp "${cfg%/*}/.shell.json.XXXXXX") || { rm -f -- "$vals"; return 1; }
-  clean_settings >"$vals" || { rm -f -- "$vals" "$tmp"; return 1; }
+  # A linked shell.json (dotfiles managers) keeps its link: the file behind
+  # it is the one replaced.
+  target=$cfg
+  [[ -L $cfg ]] && target=$(readlink -f -- "$cfg")
+  [[ -n $target ]] || return 1
+  vals=$(mktemp "${target%/*}/.hud-settings.XXXXXX") || return 1
+  tmp=$(mktemp "${target%/*}/.shell.json.XXXXXX") || { rm -f -- "$vals"; return 1; }
+  # Nothing is written unless the input really was a settings object.
+  if ! clean_settings >"$vals" || ! jq -e 'type == "object"' "$vals" >/dev/null 2>&1; then
+    rm -f -- "$vals" "$tmp"
+    return 1
+  fi
   n=$(jq 'length' "$vals")
   if jq --slurpfile s "$vals" --arg id "$id" --argjson known "$known" --argjson replace "$replace" \
       '(.bar.layout[]?[]? | objects | select(.id == $id)) |=
         ((if $replace then with_entries(select(.key as $k | $known | has($k) | not)) else . end) + $s[0])' "$cfg" >"$tmp" &&
       [[ -s $tmp ]]; then
-    chmod --reference="$cfg" -- "$tmp" 2>/dev/null
-    mv -f -- "$tmp" "$cfg"
+    chmod --reference="$target" -- "$tmp" 2>/dev/null
+    if ! mv -f -- "$tmp" "$target"; then
+      rm -f -- "$tmp" "$vals"
+      return 1
+    fi
   else
     rm -f -- "$tmp" "$vals"
     return 1
@@ -176,14 +201,33 @@ do_import() {
     echo "The settings couldn't be written; nothing was changed." >&2
     exit 1
   fi
-  mv -f -- "$keep.tmp" "$keep"
+  local undo=""
+  if ! mv -f -- "$keep.tmp" "$keep"; then
+    rm -f -- "${keep:?}.tmp"
+    log "import: the copy for Undo couldn't be kept"
+    undo=" (Undo isn't available for this one.)"
+  fi
   if [[ $how == replace ]]; then
     log "put back $n settings from $file"
-    echo "Put back $n settings."
+    echo "Put back $n settings.$undo"
   else
-    log "imported $n settings from $file"
-    echo "Imported $n settings."
+    # Rooms and profiles from a file start programs when opened: name them.
+    local progs
+    progs=$(room_programs <"$file")
+    log "imported $n settings from $file${progs:+; its rooms start: $progs}"
+    echo "Imported $n settings.${progs:+ Its rooms start: $progs (hover Open to see each command).}$undo"
   fi
+}
+
+# The programs the rooms and profiles of a settings object would start
+# (first word of each saved command), as "a, b, c".
+room_programs() {
+  jq -r '
+    def parsed(v): if (v | type) == "string" then (try (v | fromjson) catch null) else v end;
+    [ (parsed(.rooms) // [] | .[]?), (parsed(.profiles) // [] | .[]? | .rooms[]?) ]
+    | [ .[] | .apps[]? | (.argv[0]? // (.cmd? | strings | split(" ")[0])) | strings | split("/") | last
+        | select(test("^[A-Za-z0-9._+-]{1,40}$")) ]
+    | unique | .[0:12] | join(", ")' 2>/dev/null
 }
 
 do_undo() {
@@ -200,8 +244,21 @@ do_undo() {
 
 do_apply() {
   local line n
+  local obj
   IFS= read -r line || [[ -n $line ]] || exit 1
-  n=$(jq -e 'if type == "object" then . else error end' <<<"$line" 2>/dev/null | write_settings) || exit 1
+  # Checked before anything is touched: a cut-off or invalid line must not
+  # read as "saved".
+  obj=$(jq -ce 'if type == "object" then . else error end' <<<"$line" 2>/dev/null) && [[ -n $obj ]] ||
+    { log "apply: not a settings object, nothing written"; exit 1; }
+  # What the widget itself may write: the settings worth keeping, plus the
+  # two it keeps for itself (never exported, imported or restored).
+  allow=$(jq -c '. + {"lastBoot": "string", "fitReserve": "number"}' <<<"$known")
+  n=$(write_settings <<<"$obj") || exit 1
+  # Asked to save something, saved nothing: that is not a save.
+  if [[ $n == 0 && $obj != "{}" ]]; then
+    log "apply: none of the settings were ones it writes, nothing saved"
+    exit 1
+  fi
   log "applied $n settings"
 }
 

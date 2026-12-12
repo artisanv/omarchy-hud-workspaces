@@ -520,27 +520,38 @@ What it changes, all under `~/.config/hypr/` and all undone by **Remove**:
 **Nothing is changed without a way back, and nothing is called done until Hyprland
 confirms it.** `install`, `drop` and `remove` all run the same five steps:
 
-1. **Preflight.** Hyprland must answer and its config must have no errors already, so a
-   later error can only come from this change. If not: nothing is changed.
+1. **Preflight.** Only one run at a time (a lock). Hyprland must answer and its config
+   must have no errors already, so a later error can only come from this change. If not:
+   nothing is changed. (**Remove** is the exception: errors that are already there don't
+   block the way out, only new ones do.)
 2. **Verified backup.** Every file that may change is copied to
-   `~/.config/omarchy/hud-workspaces/backups/` (last 20 kept) and each copy is compared
-   byte for byte with its original. If a copy can't be made or doesn't match: nothing is
-   changed.
+   `~/.config/omarchy/hud-workspaces/backups/` and each copy is compared byte for byte
+   with its original. If a copy can't be made or doesn't match: nothing is changed. The
+   last 20 copies are kept, and always the first copy of each file (what it looked like
+   before HUD Workspaces touched it).
 3. **Edits.** Each file is replaced in one step (a temporary file, then a rename), so a
-   file is never left half-written. A symlinked config keeps its link.
-4. **Confirmation.** Hyprland must acknowledge the reload, report no config errors, and
-   its live key bindings must be the ones just written.
+   file is never left half-written. A symlinked config keeps its link. Inside the marked
+   blocks only the lines `ws-setup` wrote are ever removed: a block whose end marker was
+   edited or deleted can't take the rest of your file with it.
+4. **Confirmation.** Hyprland must acknowledge the reload, report no config errors, have
+   run the generated file to its end *in that reload*, and its live key bindings must be
+   the ones just written. (The loader line uses `pcall`, which would hide an error from
+   the config check, so `ws-setup` asks Hyprland directly whether the file finished.)
 5. **Commit.** Only then are the chosen options remembered and success reported.
 
-If step 3 or 4 fails, every file is put back and compared with its copy. The message says
-exactly where things stand: *restored and checked* (exit 1), or which file could not be
-put back and where its copy is (exit 4). Exit 5 means the change is live and confirmed
-but the remembered options couldn't be saved. The panel shows the same message and the
-switch only moves once the change is confirmed.
+If step 3 or 4 fails, or the run is interrupted (Ctrl+C, a shell restart), every file is
+put back and compared with its copy, and Hyprland must be running what it ran before. The
+message says exactly where things stand: *restored and checked* (exit 1), or which file
+could not be put back and where its copy is (exit 4). Exit 5 means the change is live and
+confirmed but the remembered options couldn't be saved. The panel shows the same message
+and the switch only moves once the change is confirmed. A mistyped option (`--nodrop`)
+is refused instead of installing something else.
 
 If you pasted the snippets from an earlier version of this README into
 `bindings.lua` / `input.lua`, **Install** finds them and moves them into the managed
-file. If you delete the plugin without running **Remove**, the generated file notices and
+file. If you edited a pasted snippet so that it can't be told apart from your own lines,
+Install stops, changes nothing and asks you to delete it yourself. Your own binds that
+call `ws-step` are left alone. If you delete the plugin without running **Remove**, the generated file notices and
 binds nothing, so your keys and swipe go back to stock instead of breaking.
 
 **After an Omarchy update**: updates can rewrite the Hyprland config. The widget checks
@@ -549,7 +560,8 @@ notification and shows **Re-apply** in Setup (also when the files are right but 
 isn't running them). To have it re-applied automatically
 after every update instead, install with `--auto-reapply` (adds
 `~/.config/omarchy/hooks/post-update.d/hud-workspaces.hook`; it edits your Hyprland
-config without asking, which is why it's opt-in).
+config without asking, which is why it's opt-in). **Install** / **Re-apply** from the
+panel leave that choice as it is; `ws-setup install --no-auto-reapply` removes the hook.
 
 ---
 
@@ -747,7 +759,20 @@ the MIT licence; keep it with this plugin, or remove it from your own fork.
 
 ## Changelog
 
-- **1.21.0**: **Also:** attention light on cards and the stack chip (Hyprland's
+- **1.21.0**: **Setup, second review:** the confirmation also proves the
+  generated file ran to its end in that reload (Lua's `package.loaded`, cleared before
+  the reload), so a same-options reinstall or an error hidden by the loader's `pcall`
+  can't pass; a lock allows one run at a time; an interrupted run rolls back; old pasted
+  snippets are recognised by their own lines only and removed only line by line; "restored"
+  also needs Hyprland to run what it ran before; a damaged end marker can't take the rest
+  of a file; a stock swipe line that came back is switched off; hand-pasted lines that
+  can't be removed stop the install with the reason; a plain install keeps a hook you
+  opted into (`--no-auto-reapply` removes it); unknown options are refused; `remove`
+  works when the config already has errors; the first copy of each file is never pruned
+  and a run that changed nothing leaves no copies. `ws-settings apply` fails on invalid
+  input instead of reporting a save, keeps a linked `shell.json` a link, and checks the
+  copy it keeps before a reset; an import names the programs its rooms start; `ws-step
+  goto` takes a number only. **Also:** attention light on cards and the stack chip (Hyprland's
   urgent flag); a fresh start reports what it cleared and offers it back; room and
   profile cards on 6-10 stay on the bar before their apps open; **Keep the card** while
   "Close apps & delete" is waiting; a window drop is tested in its own screen's

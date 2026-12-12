@@ -623,7 +623,7 @@ BarWidget {
   // and the notice comes from how the command really ended.
   function settingsReplaced(what) {
     return function(code, out, err) {
-      var first = String(code === 0 ? out : err).trim().split("\n")[0].slice(0, 200)
+      var first = String(code === 0 ? out : err).trim().split("\n")[0].slice(0, 360)
       if (code === 0) root.backupNotice = (first !== "" ? first : what + " done.") + " Undo puts back what you had."
       else root.backupNotice = first !== "" ? first : what + " failed; nothing was changed. See the log."
       if (code !== 0) root.logLine(what.toLowerCase() + " failed (exit " + code + ")")

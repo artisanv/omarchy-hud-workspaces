@@ -225,6 +225,7 @@ force_dir=""
 case $mode in
   goto)
     target=${2:?usage: ws-step goto <id>}
+    [[ $target =~ ^[0-9]{1,2}$ ]] || { echo "usage: ws-step goto <id>" >&2; exit 2; }
     [[ $target == "$cur" ]] && exit 0
     tidx=$(index_of "$target")
     ;;

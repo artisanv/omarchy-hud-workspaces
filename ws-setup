@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # ws-setup — install, remove or check HUD Workspaces' Hyprland integration.
 #
-#   ws-setup install [--no-drop] [--auto-reapply] [--quiet]
+#   ws-setup install [--no-drop] [--auto-reapply | --no-auto-reapply] [--quiet]
 #       number keys follow the bar, 3-finger swipe follows the bar, and
 #       (unless --no-drop) window drop onto cards. --auto-reapply also adds
 #       an Omarchy post-update hook that runs `reapply` after each update
-#       (opt-in: it edits your Hyprland config without asking)
+#       (opt-in: it edits your Hyprland config without asking);
+#       --no-auto-reapply takes that hook away again. With neither, a hook
+#       you opted into stays and none is added.
 #   ws-setup drop on|off
 #                       turn window drop on or off in an integration that is
 #                       already installed: rewrites only the generated file
@@ -35,9 +37,12 @@
 # kept) and the copy compared with the original; if that fails, the run
 # stops having changed nothing. Files are then replaced in one step each,
 # Hyprland is reloaded, and the run only counts as done when Hyprland
-# acknowledged the reload, reports no config errors and is running the
-# expected key bindings. Otherwise every file is put back and compared
-# with its copy before "restored" is reported.
+# acknowledged the reload, reports no config errors, ran the generated
+# file to its end in that reload, and is running the expected key
+# bindings. Otherwise every file is put back and compared with its copy,
+# and Hyprland must be running what it ran before, before "restored" is
+# reported. One run at a time (a lock), and a run that is interrupted
+# puts things back the same way.
 #
 # Exit status: 0 done and confirmed · 1 failed, nothing changed (or the
 # previous config is back and verified) · 2 usage · 3 `drop` without an
@@ -57,7 +62,6 @@ bindings=$hypr/bindings.lua
 state_dir=${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/hud-workspaces
 state=$state_dir/setup.json
 hook=${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/hooks/post-update.d/hud-workspaces.hook
-here=$(dirname "$(readlink -f "$0")")
 # Where the generated file looks for the plugin (it uses $HOME too).
 plugin_dir=$HOME/.config/omarchy/plugins/swordfish.workspaces
 
@@ -69,13 +73,17 @@ log() {
 
 quiet=0
 drop=1
-auto=0
+auto=""   # 1 add the post-update hook, 0 take it away, "" leave it as it is
 for arg in "$@"; do
   case $arg in
     --no-drop) drop=0 ;;
     --drop) drop=1 ;;
     --quiet) quiet=1 ;;
     --auto-reapply) auto=1 ;;
+    --no-auto-reapply) auto=0 ;;
+    on|off) [[ $mode == drop ]] || { echo "ws-setup: unknown argument $arg" >&2; exit 2; } ;;
+    # A mistyped option must not quietly install something else.
+    *) echo "ws-setup: unknown argument $arg" >&2; exit 2 ;;
   esac
 done
 say() { (( quiet )) || echo "$@"; }
@@ -167,9 +175,47 @@ backup_dir=$state_dir/backups
 tx_files=()      # every path this run may change
 tx_saved=()      # its verified copy; "" = the file did not exist before
 tx_unrestored=() # filled by rollback: what could not be put back
+tx_open=0        # 1 between the snapshot and the commit
 hypr_errors=""
+pre_errors=""    # config errors Hyprland reported before the run
+pre_live=""      # what Hyprland was running before the run
+old_errors_ok=0  # remove only: errors that were there before don't block it
+fail_why=""      # a more exact reason from a failed edit step
+module='package.loaded["hypr.hud_workspaces"]'
 
 die() { echo "$1" >&2; log "$mode: $1"; exit "${2:-1}"; }
+
+# Everything a changing run needs must be there before it starts.
+need_tools() {
+  local t
+  for t in jq hyprctl awk cmp flock mktemp; do
+    command -v "$t" >/dev/null 2>&1 || die "ws-setup needs '$t', which isn't installed; nothing changed."
+  done
+}
+
+# One changing run at a time: a second one (the widget, a terminal, the
+# post-update hook) would snapshot or roll back over the first.
+take_lock() {
+  local dir=${XDG_RUNTIME_DIR:-}
+  if [[ -z $dir || ! -d $dir || ! -w $dir ]]; then
+    dir=$state_dir
+    ( umask 077; mkdir -p -- "$dir" ) 2>/dev/null
+  fi
+  # (Braces: a bare `exec` would keep the 2>/dev/null for the whole run.)
+  { exec 9>>"$dir/hud-workspaces-setup.lock"; } 2>/dev/null ||
+    die "Couldn't take the setup lock in $dir; nothing changed."
+  flock -n 9 || die "Another ws-setup is still running; nothing changed. Try again in a moment."
+}
+
+# Interrupted between the snapshot and the commit: put everything back.
+interrupted() {
+  trap '' INT TERM HUP PIPE
+  (( tx_open )) && undo_and_exit "Interrupted before the change was confirmed"
+  exit 130
+}
+tx_begin() { tx_open=1; trap interrupted INT TERM HUP PIPE; }
+# Confirmed: the few writes of the commit are not to be cut short either.
+tx_end() { tx_open=0; trap '' INT TERM HUP PIPE; }
 
 # The real file behind a path, so a symlinked config (dotfiles managers)
 # keeps its link.
@@ -212,7 +258,7 @@ snapshot() {
   ( umask 077; mkdir -p -- "$backup_dir" ) 2>/dev/null
   [[ -d $backup_dir && -w $backup_dir ]] || return 1
   for f in "$@"; do
-    if [[ -e $f || -L $f ]]; then
+    if [[ -e $f ]]; then
       [[ -f $f && -r $f ]] || return 1
       b="$backup_dir/${f##*/}.$(date +%Y%m%d-%H%M%S).$$"
       if ! cp -p -- "$f" "$b" 2>/dev/null || ! cmp -s -- "$f" "$b"; then
@@ -228,23 +274,43 @@ snapshot() {
   done
 }
 
-# Keep the last 20 copies ws-setup made. Only its own files
-# (<name>.lua.<date>-<time>.<pid>): the settings backups that ws-settings
-# keeps in the same folder are never touched.
+# Keep the last 20 copies ws-setup made, and always the oldest copy of
+# each file (what it looked like before HUD Workspaces first touched it).
+# Only its own files (<name>.lua.<date>-<time>.<pid>): the settings backups
+# that ws-settings keeps in the same folder are never touched.
 prune_backups() {
-  local old
-  ls -1t -- "$backup_dir" 2>/dev/null | grep -E '\.lua\.[0-9]{8}-[0-9]{6}\.[0-9]+$' | tail -n +21 |
-    while IFS= read -r old; do rm -f -- "${backup_dir:?}/${old:?}"; done
+  local old all first
+  all=$(ls -1t -- "$backup_dir" 2>/dev/null | grep -E '\.lua\.[0-9]{8}-[0-9]{6}\.[0-9]+$')
+  [[ -n $all ]] || return 0
+  # Oldest per file name: the last one listed for it.
+  first=$(awk '{ name = $0; sub(/\.[0-9]+-[0-9]+\.[0-9]+$/, "", name); last[name] = $0 } END { for (k in last) print last[k] }' <<<"$all")
+  tail -n +21 <<<"$all" | while IFS= read -r old; do
+    grep -qxF -- "$old" <<<"$first" && continue
+    rm -f -- "${backup_dir:?}/${old:?}"
+  done
+}
+
+# A run that changed nothing in the end leaves no copies behind: they are
+# the same as the files, and would only push older copies out.
+drop_copies() {
+  local b
+  (( ${#tx_saved[@]} )) || return 0
+  for b in "${tx_saved[@]}"; do
+    [[ -n $b ]] && rm -f -- "${b:?}"
+  done
+  return 0
 }
 
 # rollback: put every snapshotted file back the way it was and check each
 # one. Returns 0 only when every file is verified to be in its previous
 # state; otherwise tx_unrestored lists what needs a look.
 rollback() {
-  local i f b rc=0
+  local i f b t rc=0
   tx_unrestored=()
   for i in "${!tx_files[@]}"; do
     f=${tx_files[i]} b=${tx_saved[i]}
+    # A replacement that was cut short may have left its temporary file.
+    t=$(real "$f") && [[ -n $t ]] && rm -f -- "${t:?}".hud.?????? 2>/dev/null
     if [[ -n $b ]]; then
       cmp -s -- "$b" "$f" 2>/dev/null && continue
       if ! put "$f" <"$b" || ! chmod --reference="$b" -- "$f" || ! cmp -s -- "$b" "$f"; then
@@ -252,7 +318,9 @@ rollback() {
         rc=1
       fi
     else
-      rm -f -- "${f:?}" 2>/dev/null
+      # Through a link it is the file behind it that goes (the link was
+      # there before, pointing at nothing).
+      t=$(real "$f") && [[ -n $t ]] && rm -f -- "${t:?}" 2>/dev/null
       if [[ -e $f ]]; then
         tx_unrestored+=("$f (was not there before; delete it)")
         rc=1
@@ -279,6 +347,45 @@ hypr_check_errors() {
   [[ -z $hypr_errors ]] || return 2
 }
 
+# Run one Lua expression in Hyprland; 0 only when it answered "ok" (an
+# assert that fails answers with the error instead).
+hypr_eval_ok() {
+  local out
+  out=$(hyprctl eval "$1" 2>&1) || return 1
+  [[ $(tr -d '[:space:]' <<<"$out") == ok ]]
+}
+
+# Did the generated file run to its end in the config Hyprland is running
+# now? Lua's require records `true` for a file that finished and something
+# else (or nothing) for one that failed part-way or was never loaded, even
+# though the loader line swallows the error with pcall.
+hypr_ran() {
+  if [[ $1 == removed ]]; then
+    hypr_eval_ok "assert($module == nil, \"hud_workspaces.lua is still loaded\")"
+  else
+    hypr_eval_ok "assert($module == true, \"hud_workspaces.lua did not run to its end\")"
+  fi
+}
+
+# Config errors that were not there before this run (0 = there are some).
+new_errors() {
+  [[ -n $hypr_errors ]] || return 1
+  [[ -n $pre_errors ]] || return 0
+  # Without line numbers: taking lines out above an old error moves it.
+  grep -vxFf <(sed -E 's/:[0-9]+(:[0-9]+)?:/:/g' <<<"$pre_errors") \
+    <(sed -E 's/:[0-9]+(:[0-9]+)?:/:/g' <<<"$hypr_errors") | grep -q .
+}
+
+# hypr_check_errors, except that `remove` isn't blocked by errors that
+# were already there (it may be the very thing that fixes them).
+errors_settled() {
+  local rc
+  hypr_check_errors
+  rc=$?
+  (( rc == 2 && old_errors_ok )) && ! new_errors && return 0
+  return $rc
+}
+
 # What Hyprland is running right now, from its live key bindings:
 # "drop", "nodrop", "removed" ("partial" if only half is there), or
 # nothing and a non-zero status when it can't be asked.
@@ -293,15 +400,20 @@ hypr_live() {
 }
 
 # confirm <drop|nodrop|removed>: reload and confirm the result. 0 = the
-# reload was acknowledged, there are no config errors and Hyprland runs
-# the expected bindings; 1 = no acknowledgement; 2 = config errors;
-# 3 = reloaded, but it isn't running what was just written.
+# reload was acknowledged, there are no config errors, the generated file
+# ran to its end in this reload (or, for removed, is no longer loaded) and
+# Hyprland runs the expected bindings; 1 = no acknowledgement; 2 = config
+# errors; 3 = reloaded, but it isn't running what was just written.
 confirm() {
   local want=$1 try
+  # Forget that the generated file ever ran, so "it ran" below can only be
+  # true because of this reload: an install that changes nothing in the
+  # bindings can't pass on what was loaded before.
+  hypr_eval_ok "rawset(package.loaded, \"hypr.hud_workspaces\", nil)" || return 1
   hypr_reload || return 1
-  hypr_check_errors || return $?
+  errors_settled || return $?
   for try in 1 2 3 4 5; do
-    [[ $(hypr_live) == "$want" ]] && return 0
+    [[ $(hypr_live) == "$want" ]] && hypr_ran "$want" && return 0
     sleep 0.4
   done
   return 3
@@ -319,7 +431,9 @@ why_unconfirmed() {
 # returns: exit 1 = previous config back and verified, exit 4 = it needs
 # a look.
 undo_and_exit() {
-  local why=$1 errors=$hypr_errors
+  local why=$1 errors=$hypr_errors try
+  trap '' INT TERM HUP
+  tx_open=0
   if ! rollback; then
     echo "$why, and the previous files could NOT all be put back:" >&2
     printf '  %s\n' "${tx_unrestored[@]}" >&2
@@ -327,13 +441,20 @@ undo_and_exit() {
     log "$mode: $why; restore FAILED for: ${tx_unrestored[*]}"
     exit 4
   fi
-  if hypr_reload && hypr_check_errors; then
-    echo "$why; your previous config was restored and checked. Nothing changed." >&2
-    [[ -n $errors ]] && echo "$errors" >&2
-    log "$mode: $why; previous config restored and verified${errors:+: $errors}"
-    exit 1
+  # The files are back; Hyprland must also be running what it ran before.
+  if hypr_reload && errors_settled; then
+    for try in 1 2 3 4 5; do
+      if [[ -z $pre_live || $(hypr_live) == "$pre_live" ]]; then
+        echo "$why; your previous config was restored and checked. Nothing changed." >&2
+        [[ -n $errors ]] && echo "$errors" >&2
+        log "$mode: $why; previous config restored and verified${errors:+: $errors}"
+        drop_copies
+        exit 1
+      fi
+      sleep 0.4
+    done
   fi
-  echo "$why. Your previous files are back and checked, but Hyprland didn't confirm loading them: run 'hyprctl reload'." >&2
+  echo "$why. Your previous files are back and checked, but Hyprland didn't confirm running them again: run 'hyprctl reload'." >&2
   [[ -n $errors ]] && echo "$errors" >&2
   log "$mode: $why; files restored and verified, reload of the restored config unconfirmed"
   exit 4
@@ -342,41 +463,76 @@ undo_and_exit() {
 # Before any edit: Hyprland must answer, and the config must be clean, so
 # a later error can only come from this run.
 preflight() {
+  need_tools
+  take_lock
   hypr_check_errors
   case $? in
     1) die "Can't reach Hyprland to check the result afterwards; nothing changed." ;;
-    2) echo "Your Hyprland config already has errors; fix them first. Nothing changed." >&2
-       echo "$hypr_errors" >&2
-       log "$mode: config already has errors, nothing changed: $hypr_errors"
-       exit 1 ;;
+    2) pre_errors=$hypr_errors
+       if (( ! old_errors_ok )); then
+         echo "Your Hyprland config already has errors; fix them first. Nothing changed." >&2
+         echo "$hypr_errors" >&2
+         log "$mode: config already has errors, nothing changed: $hypr_errors"
+         exit 1
+       fi ;;
   esac
+  pre_live=$(hypr_live) && [[ -n $pre_live ]] ||
+    die "Can't read Hyprland's key bindings to check the result afterwards; nothing changed."
 }
 
 # Remove the README snippets earlier versions asked people to paste.
 # A file is rewritten only if that really removes the snippet.
+# The snippets are recognised by their own lines. A plain use of ws-step
+# (your own binds, like the example in the README) is not one of them.
+legacy_bindings='^-- HUD Workspaces: Super\+<number>|^local hud_ws_step'
+legacy_input='^-- 3-finger swipe follows HUD Workspaces|^-- Drag a window and drop it on a workspace number in the bar|Drop dragged window on bar workspace|ws_step \.\. " swipe (left|right)"'
+
+# While a snippet is being skipped its lines are held, and given back if
+# a line doesn't look like part of it (a comment, its own `local`, the
+# loop or call it consists of, an indented line) or its end never comes:
+# an edited snippet can't take the lines after it. It then still counts
+# as present, and the run stops with the reason.
 strip_legacy() {
   local tmp rc=0
-  if [[ -f $bindings ]] && grep -q 'swordfish.workspaces/ws-step' "$bindings"; then
+  if [[ -f $bindings ]] && grep -qE -- "$legacy_bindings" "$bindings"; then
     tmp=$(mktemp) || return 1
-    if awk '
-      /^-- HUD Workspaces: Super\+<number>/ { skip = 1 }
+    if ! awk '
+      function give_back(   i) { for (i = 1; i <= n; i++) print held[i]; n = 0; skip = 0; inblock = 0 }
+      !skip && /^-- HUD Workspaces: Super\+<number>/ { skip = 1; n = 0 }
+      skip { held[++n] = $0 }
       skip && /^local hud_ws_step/ { inblock = 1 }
-      skip && inblock && /^end$/ { skip = 0; inblock = 0; next }
+      skip && inblock && /^end$/ { skip = 0; inblock = 0; n = 0; next }
+      skip && (n > 30 || !/^(--|local hud_ws_step|for |[ \t]|$)/) { give_back(); next }
       !skip
-    ' "$bindings" >"$tmp" && ! grep -q 'swordfish.workspaces/ws-step' "$tmp"; then
+      END { if (skip) give_back() }
+    ' "$bindings" >"$tmp" || grep -qE -- "$legacy_bindings" "$tmp"; then
+      # Left in, it would bind the keys a second time: say so and stop.
+      fail_why="The HUD Workspaces lines pasted into $bindings by hand couldn't be taken out automatically (delete them and try again)"
+      rc=1
+    else
       put "$bindings" <"$tmp" || rc=1
     fi
     rm -f -- "${tmp:?}"
+    (( rc == 0 )) || return 1
   fi
-  if [[ -f $input ]] && grep -qE 'swordfish.workspaces/ws-step|Drop dragged window on bar workspace' "$input"; then
+  if [[ -f $input ]] && grep -qE -- "$legacy_input" "$input"; then
     tmp=$(mktemp) || return 1
-    if awk '
-      /^-- 3-finger swipe follows HUD Workspaces/ { skip = 1 }
-      skip == 1 && /ws_step \.\. " swipe right"/ { skip = 0; next }
-      /^-- Drag a window and drop it on a workspace number in the bar/ { skip = 2 }
-      skip == 2 && /Drop dragged window on bar workspace/ { skip = 0; next }
+    if ! awk '
+      function give_back(   i) { for (i = 1; i <= n; i++) print held[i]; n = 0; skip = 0 }
+      !skip && /^-- 3-finger swipe follows HUD Workspaces/ { skip = 1; n = 0 }
+      !skip && /^-- Drag a window and drop it on a workspace number in the bar/ { skip = 2; n = 0 }
+      skip { held[++n] = $0 }
+      skip == 1 && /ws_step \.\. " swipe right"/ { skip = 0; n = 0; next }
+      skip == 2 && /Drop dragged window on bar workspace/ { skip = 0; n = 0; next }
+      skip == 1 && !/^(--|local |hl\.gesture\(|[ \t]|$)/ { give_back(); next }
+      skip == 2 && !/^(--|local |hl\.bind\(|end|[ \t]|[})]|$)/ { give_back(); next }
+      skip && n > 60 { give_back(); next }
       !skip
-    ' "$input" >"$tmp" && ! grep -qE 'swordfish.workspaces/ws-step|Drop dragged window on bar workspace' "$tmp"; then
+      END { if (skip) give_back() }
+    ' "$input" >"$tmp" || grep -qE -- "$legacy_input" "$tmp"; then
+      fail_why="The HUD Workspaces lines pasted into $input by hand couldn't be taken out automatically (delete them and try again)"
+      rc=1
+    else
       put "$input" <"$tmp" || rc=1
     fi
     rm -f -- "${tmp:?}"
@@ -385,32 +541,43 @@ strip_legacy() {
 }
 
 legacy_present() {
-  grep -qs 'swordfish.workspaces/ws-step' "$bindings" ||
-    grep -qsE 'swordfish.workspaces/ws-step|Drop dragged window on bar workspace' "$input"
+  grep -qsE -- "$legacy_bindings" "$bindings" || grep -qsE -- "$legacy_input" "$input"
 }
 
 # Comment the stock swipe out inside markers (also adopts the bare
 # "-- hl.gesture(...)" left by the old README instructions).
 stock_gesture_off() {
   [[ -f $input ]] || return 0
-  grep -qF -- "$gesture_begin" "$input" && return 0
-  rewrite "$input" -v g="$stock_gesture" -v b="$gesture_begin" -v e="$end_mark" '
-    !done && ($0 == g || $0 == "-- " g) {
-      print b; print "-- " g; print e; done = 1; next
-    }
-    /^-- Disabled: steps by workspace number, not by the bar/ { next }
-    { print }
-  '
+  if ! grep -qF -- "$gesture_begin" "$input"; then
+    rewrite "$input" -v g="$stock_gesture" -v b="$gesture_begin" -v e="$end_mark" '
+      !done && ($0 == g || $0 == "-- " g) {
+        print b; print "-- " g; print e; done = 1; next
+      }
+      /^-- Disabled: steps by workspace number, not by the bar/ { next }
+      { print }
+    ' || return 1
+  fi
+  # A stock line that is active all the same (an update or a hand edit put
+  # one back next to the markers): both swipes would fire.
+  if stock_gesture_active; then
+    rewrite "$input" -v g="$stock_gesture" '$0 == g { print "-- " g; next } { print }' || return 1
+  fi
+  return 0
 }
 
 stock_gesture_on() {
   [[ -f $input ]] || return 0
   if grep -qF -- "$gesture_begin" "$input"; then
-    rewrite "$input" -v g="$stock_gesture" -v b="$gesture_begin" -v e="$end_mark" '
+    # Inside the markers only the lines ws-setup wrote are handled: if the
+    # end marker is gone or was edited, the rest of the file is kept.
+    # A stock line that is already active beside the block stays the only one.
+    local have=0
+    stock_gesture_active && have=1
+    rewrite "$input" -v g="$stock_gesture" -v b="$gesture_begin" -v e="$end_mark" -v have="$have" '
       $0 == b { inside = 1; next }
       inside && $0 == e { inside = 0; next }
-      inside && $0 == "-- " g { print g; next }
-      inside { next }
+      inside && $0 == "-- " g { if (!have) print g; next }
+      inside { inside = 0 }
       { print }
     ' || return 1
   fi
@@ -448,14 +615,25 @@ add_loader() {
 # Takes the block out, and the blank line add_loader put before it (blank
 # lines at the end of the file go with it).
 remove_loader() {
-  loader_present || return 0
-  rewrite "$main" -v b="$begin_mark" -v e="$end_mark" '
-    $0 == b { inside = 1; next }
-    inside && $0 == e { inside = 0; next }
-    inside { next }
-    /^$/ { blank++; next }
-    { while (blank > 0) { print ""; blank-- } print }
-  '
+  [[ -f $main ]] || return 0
+  # Only the block's own lines go: with the end marker gone or edited,
+  # everything after the loader line is kept.
+  if loader_present; then
+    rewrite "$main" -v b="$begin_mark" -v e="$end_mark" -v l='pcall(require, "hypr.hud_workspaces")' '
+      $0 == b { inside = 1; next }
+      inside && $0 == e { inside = 0; next }
+      inside && $0 == l { next }
+      inside { inside = 0 }
+      /^$/ { blank++; next }
+      { while (blank > 0) { print ""; blank-- } print }
+    ' || return 1
+  fi
+  # Still loaded from somewhere (a loader line outside the markers)?
+  if grep -qF 'require, "hypr.hud_workspaces"' "$main" 2>/dev/null; then
+    fail_why="$main still loads hud_workspaces.lua outside the marked block (take that line out and try again)"
+    return 1
+  fi
+  return 0
 }
 
 write_gen() {
@@ -537,19 +715,28 @@ do_install() {
     die "The plugin isn't installed in $plugin_dir; nothing changed."
   preflight
   snapshot "$main" "$input" "$bindings" "$gen" ||
-    die "Couldn't make a verified backup of your Hyprland config in $backup_dir; nothing changed."
+    { drop_copies; die "Couldn't make a verified backup of your Hyprland config in $backup_dir; nothing changed."; }
+  tx_begin
   if ! { strip_legacy && stock_gesture_off && write_gen && add_loader; }; then
-    undo_and_exit "A config file couldn't be written"
+    undo_and_exit "${fail_why:-A config file could not be written}"
   fi
+  # The files must describe a complete install before Hyprland is asked.
+  [[ $(status_json | jq -r '.ok' 2>/dev/null) == true ]] ||
+    undo_and_exit "The edited files don't add up to a complete install"
   confirm "$(want_live)" || undo_and_exit "$(why_unconfirmed $?)"
-  # Confirmed: now remember it.
-  [[ $mode == reapply && -x $hook ]] && auto=1
+  tx_end
+  # Confirmed: now remember it. A hook you opted into stays unless
+  # --no-auto-reapply says otherwise; none is added unless asked.
+  if [[ -z $auto ]]; then
+    [[ -x $hook ]] && auto=1 || auto=0
+  fi
   local warn=""
   write_state "$auto" || warn="the chosen options couldn't be saved in $state"
   if (( auto )); then
     install_hook || warn=${warn:+$warn; }"the post-update hook couldn't be written"
   else
     rm -f -- "${hook:?}"
+    [[ ! -e $hook ]] || warn=${warn:+$warn; }"the post-update hook couldn't be removed ($hook)"
   fi
   prune_backups
   log "installed (drop=$drop)${warn:+, but $warn}"
@@ -567,11 +754,14 @@ do_set_drop() {
   fi
   preflight
   snapshot "$gen" ||
-    die "Couldn't make a verified backup of $gen in $backup_dir; nothing changed."
+    { drop_copies; die "Couldn't make a verified backup of $gen in $backup_dir; nothing changed."; }
+  tx_begin
   write_gen || undo_and_exit "The generated file couldn't be written"
   confirm "$(want_live)" || undo_and_exit "$(why_unconfirmed $?)"
+  tx_end
+  # The hook itself says whether re-applying after updates is on.
   local was_auto=0
-  [[ $(jq -r '.autoReapply' "$state" 2>/dev/null) == true ]] && was_auto=1
+  [[ -x $hook ]] && was_auto=1
   prune_backups
   if ! write_state "$was_auto"; then
     die "Window drop is $([[ $drop == 1 ]] && echo on || echo off) and running, but the choice couldn't be saved in $state." 5
@@ -580,16 +770,35 @@ do_set_drop() {
   say "Window drop $([[ $drop == 1 ]] && echo on || echo off)."
 }
 
+# Take the generated file away. Through a link it is the file behind it
+# that goes, so putting it back (a failed run) finds the link still there.
+remove_gen() {
+  local target
+  target=$(real "$gen") && [[ -n $target ]] || return 1
+  rm -f -- "${target:?}"
+  [[ ! -e $target ]]
+}
+
 do_remove() {
+  # Errors that are already there must not stop the way out; new ones do.
+  old_errors_ok=1
   preflight
   snapshot "$main" "$input" "$bindings" "$gen" ||
-    die "Couldn't make a verified backup of your Hyprland config in $backup_dir; nothing changed."
-  if ! { strip_legacy && remove_loader && stock_gesture_on && rm -f -- "${gen:?}"; }; then
-    undo_and_exit "A config file couldn't be written"
+    { drop_copies; die "Couldn't make a verified backup of your Hyprland config in $backup_dir; nothing changed."; }
+  tx_begin
+  if ! { strip_legacy && remove_loader && stock_gesture_on && remove_gen; }; then
+    undo_and_exit "${fail_why:-A config file could not be written}"
   fi
   confirm removed || undo_and_exit "$(why_unconfirmed $?)"
+  tx_end
+  # Confirmed: a link that pointed at the generated file, the hook and the
+  # remembered options go too.
+  [[ -L $gen ]] && rm -f -- "${gen:?}"
   rm -f -- "${hook:?}" "${state:?}"
   prune_backups
+  if [[ -e $hook || -e $state ]]; then
+    die "The integration is removed and Hyprland confirmed it, but $hook or $state couldn't be deleted." 5
+  fi
   log "removed"
   say "HUD Workspaces Hyprland integration removed; stock keys and swipe are back."
 }
@@ -616,5 +825,5 @@ case $mode in
     fi
     ;;
   generate) generated ;;
-  *) echo "usage: ws-setup install [--no-drop] | drop on|off | remove | status | reapply" >&2; exit 2 ;;
+  *) echo "usage: ws-setup install [--no-drop] [--auto-reapply|--no-auto-reapply] | drop on|off | remove | status | reapply" >&2; exit 2 ;;
 esac
