@@ -19,9 +19,9 @@ A workspace bar widget for the [Omarchy](https://omarchy.org/) shell: HUD-style 
 cards you can reorder, name, colour and decorate with emoji or your own icons, with transitions that follow
 the order you see on the bar.
 
-Version 1.20.1 · requires Omarchy 4 (Hyprland Lua config) · `jq`, `hyprctl` and `python3` on `PATH`.
+Version 1.21.0 · requires Omarchy 4 (Hyprland Lua config) · `jq`, `hyprctl` and `python3` on `PATH`.
 
-**Tested with:** Omarchy 4.0.0 alpha · Hyprland 0.56.2 · Quickshell 0.3 · Qt 6.11. Other
+**Tested with:** Omarchy 4.6 · Hyprland 0.56 and 0.57 · Quickshell 0.3 · Qt 6.11. Other
 Hyprland versions may work; the widget warns in Settings when yours differs from the
 tested one, and problems are written to `~/.local/state/hud-workspaces/log`.
 
@@ -47,7 +47,33 @@ tested one, and problems are written to `~/.local/state/hud-workspaces/log`.
   never passed on command lines. The widget makes no network requests.
   [More](#privacy)
 
-## What's new in 1.20
+## What's new in 1.21
+
+- **Setup changes are confirmed, not assumed.** Install, Remove and the **Window drop**
+  switch change your Hyprland config only after a copy of every file has been made and
+  compared with the original. The change counts as done only when Hyprland acknowledged
+  the reload, reports no config errors and is really running the new key bindings;
+  otherwise every file is put back and checked before anything is called restored.
+  [More](#hyprland-integration)
+- **Rooms outlive their apps.** Omarchy moved from Nautilus to Files (Folio): rooms and
+  profiles saved with Nautilus now open their folders in the file manager you have, Folio
+  windows are saved with their folder, and Electron apps such as Obsidian come back as
+  the app instead of an empty Electron window. [More](#rooms)
+- **You're told when something didn't open.** A room or profile that comes back
+  incomplete says so, in the panel and as a notification, with the details in the log.
+- **Reopen apps.** A profile that is already on the bar has **Reopen apps**: it starts
+  whichever of its apps aren't open and leaves the bar alone.
+- **Restore asks, and can be undone.** **Restore backup** needs a second press, Import
+  and Restore say how they ended, and **Undo** puts back exactly what you had. Named
+  cards survive a reboot's fresh start in the backups.
+- **A Setup tab.** Hyprland integration, Backup and the log are on their own tab, so
+  Settings is just preferences.
+- **Fixes.** The card editor always shows (and saves) the card you opened it on, also
+  when you right-click another card while it is open. Deleting a room or profile takes
+  two presses. A card whose apps are being closed for a profile keeps its name until
+  they are gone. **+** says so when all ten workspaces are in use.
+
+### In 1.20
 
 - **Arrange the stack by hand.** In the fanned-out stack, press a card and drag it up or
   down: the others step aside, and it stays where you drop it. A plain click still takes
@@ -456,12 +482,12 @@ Three things need Hyprland's side, not just the bar:
   completes, with your chosen transition.
 - **Window drop** (optional): Super+drag a window onto a card to move it there. Only real
   window drags count: dragging a tab, text or a file inside a window up to the bar does
-  nothing. The **Window drop** switch in Settings changes nothing on its own until the
+  nothing. The **Window drop** switch in Setup changes nothing on its own until the
   integration is installed: it picks whether **Install** includes window drop. Once
   installed, it turns window drop on or off by rewriting only the generated file
   (`ws-setup drop on|off`).
 
-**Install** it from right-click **+** → **Settings** → **Hyprland integration**, or from a
+**Install** it from right-click **+** → **Setup** → **Hyprland integration**, or from a
 terminal:
 
 ```bash
@@ -484,16 +510,36 @@ What it changes, all under `~/.config/hypr/` and all undone by **Remove**:
 - comments out the stock `hl.gesture({ … action = "workspace" })` line in `input.lua`
   inside the same kind of markers (two swipes on the same fingers would fight).
 
-Every file is backed up first to `~/.config/omarchy/hud-workspaces/backups/` (last 20
-kept), and if Hyprland reports config errors afterwards the backups are put back
-automatically. If you pasted the snippets from an earlier version of this README into
+**Nothing is changed without a way back, and nothing is called done until Hyprland
+confirms it.** `install`, `drop` and `remove` all run the same five steps:
+
+1. **Preflight.** Hyprland must answer and its config must have no errors already, so a
+   later error can only come from this change. If not: nothing is changed.
+2. **Verified backup.** Every file that may change is copied to
+   `~/.config/omarchy/hud-workspaces/backups/` (last 20 kept) and each copy is compared
+   byte for byte with its original. If a copy can't be made or doesn't match: nothing is
+   changed.
+3. **Edits.** Each file is replaced in one step (a temporary file, then a rename), so a
+   file is never left half-written. A symlinked config keeps its link.
+4. **Confirmation.** Hyprland must acknowledge the reload, report no config errors, and
+   its live key bindings must be the ones just written.
+5. **Commit.** Only then are the chosen options remembered and success reported.
+
+If step 3 or 4 fails, every file is put back and compared with its copy. The message says
+exactly where things stand: *restored and checked* (exit 1), or which file could not be
+put back and where its copy is (exit 4). Exit 5 means the change is live and confirmed
+but the remembered options couldn't be saved. The panel shows the same message and the
+switch only moves once the change is confirmed.
+
+If you pasted the snippets from an earlier version of this README into
 `bindings.lua` / `input.lua`, **Install** finds them and moves them into the managed
 file. If you delete the plugin without running **Remove**, the generated file notices and
 binds nothing, so your keys and swipe go back to stock instead of breaking.
 
 **After an Omarchy update**: updates can rewrite the Hyprland config. The widget checks
 a few seconds after the shell starts and, if the integration was changed, sends a
-notification and shows **Re-apply** in Settings. To have it re-applied automatically
+notification and shows **Re-apply** in Setup (also when the files are right but Hyprland
+isn't running them). To have it re-applied automatically
 after every update instead, install with `--auto-reapply` (adds
 `~/.config/omarchy/hooks/post-update.d/hud-workspaces.hook`; it edits your Hyprland
 config without asking, which is why it's opt-in).
@@ -543,16 +589,24 @@ one queue, so two quick edits can't overwrite each other.
 Omarchy updates rewrite `~/.config/omarchy/shell.json`, and `omarchy refresh shell` resets
 it, which can wipe every name, colour, room and preference in one go. So after every
 change the widget copies its settings to `~/.config/omarchy/hud-workspaces/backups/`
-(`latest.json`, plus one file per day for the last 14 days that had cards or rooms).
+(`latest.json`, plus one file per day for the last 14 days that had cards or rooms). When
+a backup would replace named cards with a bar that has none (the fresh start after a
+reboot does that), the named ones are kept aside in `before-reset.json`.
 
-- **Restore backup** (Settings → Backup) brings back the newest backup that has your cards
-  or rooms. The widget also notices when your rooms have vanished but a backup has them,
-  and says so in a notification and in Settings.
+- **Restore backup** (Setup → Backup) brings back the newest backup that has your named
+  cards (else your rooms or profiles). It asks first: the button turns into **Confirm
+  restore**. The widget also notices when your rooms have vanished but a backup has them,
+  and says so in a notification and in Setup.
 - **Export** writes `~/hud-workspaces-settings-<date>.json`; **Import…** applies one (for
   another machine, or before reinstalling). Only known settings are imported, each
   type-checked.
+- **Undo** (shown for a day after an import or restore) puts back exactly what you had
+  before it. Import and Restore first keep your current settings in
+  `before-import.json`; if that copy can't be written, nothing is imported. The panel
+  says how each of these really ended.
 
-From a terminal: `ws-settings backup | export [file] | import <file> | restore | status`.
+From a terminal:
+`ws-settings backup | export [file] | import <file> | restore | undo | status`.
 
 ## Privacy
 
@@ -618,11 +672,21 @@ The JSON is read as one line from stdin (`-`, the default), e.g.
 `ws-room check - < room.json`. Passing it as an argument still works, but then it is
 visible to other users in `ps`.
 
+`launch` and `launch-deck` end with one line of JSON, `{"started": 2, "skipped": 1, "late": 0}`
+(apps started, apps that couldn't be, windows that never showed up); the widget uses it
+to tell you when a room didn't come back whole.
+
+A room can outlive the apps it was saved with. A file manager that is no longer installed
+has its folder opened in the one that is (the default for folders, e.g. Folio); a room
+saved as a bare runtime (`electron` alone, as Obsidian's process shows itself) is started
+through the app's desktop entry, found by its window class.
+
 Rooms are stored commands, so they're handled as data: each app is saved as an argument
 list (never a shell string), every argument is quoted when it starts, the program must
 exist, and `flatpak run` only takes a plain app id. Rooms saved by versions before 1.15
 are converted when opened (split into words, nothing executed). Treat a `rooms` value
-from someone else like a script: look at it with `ws-room check` before importing it.
+from someone else like a script: look at it with `ws-room check` before importing it, or
+hover a room's **Open** button, which lists the exact commands it will start.
 
 ## Troubleshooting
 
@@ -634,18 +698,24 @@ from someone else like a script: look at it with `ws-room check` before importin
 - **Transitions reset after `hyprctl reload`**: the widget re-applies them automatically;
   if not, run `ws-step apply`.
 - **Emoji look monochrome or missing**: install `noto-fonts-emoji`.
-- **Super+number or swipe went back to stock after an update**: Settings → Hyprland
+- **Super+number or swipe went back to stock after an update**: Setup → Hyprland
   integration → **Re-apply** (or `ws-setup reapply`). Check **Keys follow the bar** is on.
-- **Something silently doesn't work**: look at `~/.local/state/hud-workspaces/log`.
+- **Install, Remove or Window drop says it failed**: nothing was left half-done; the
+  message says whether your previous config is back and checked. "Your Hyprland config
+  already has errors" means fix those first (`hyprctl configerrors`).
+- **Something silently doesn't work**: Setup → **Open log**
+  (`~/.local/state/hud-workspaces/log`).
   ws-step, ws-room, ws-setup, ws-settings and the widget all write failures there
   (Hyprland refusing a call, a room app that couldn't start, a bar API that changed).
-- **Settings gone after an update**: Settings → Backup → **Restore backup**.
+- **Settings gone after an update**: Setup → Backup → **Restore backup**.
+- **A room says an app couldn't be started**: the program it was saved with is gone. Save
+  the room again with the app you use now (same name replaces it).
 - **A room's app opened on another workspace**: the room waits 20 seconds for each app's
   window; a slower app lands wherever you are when it finally opens.
 
 ## Uninstall
 
-1. Undo the Hyprland integration: Settings → Hyprland integration → **Remove**, or
+1. Undo the Hyprland integration: Setup → Hyprland integration → **Remove**, or
    `~/.config/omarchy/plugins/swordfish.workspaces/ws-setup remove`.
 2. Put the stock widget back: in `~/.config/omarchy/shell.json`, change the bar entry
    `"id": "swordfish.workspaces"` to `"id": "omarchy.workspaces"` (its other keys can go).
@@ -670,6 +740,31 @@ the MIT licence; keep it with this plugin, or remove it from your own fork.
 
 ## Changelog
 
+- **1.21.0**: **Setup changes are transactional** (marketplace review): `ws-setup install`,
+  `drop` and `remove` need a backup of every file that compares equal to its original
+  before anything is edited, replace files in one step each, and only commit (remembered
+  options, hook, the "done" message) after Hyprland acknowledged the reload, reports no
+  config errors and its live bindings match what was written; otherwise every file is
+  put back and compared before "restored" is reported, with distinct exit codes (1
+  nothing changed or restored and checked, 4 needs a look, 5 live but options not
+  saved). `status` gains `active` (is Hyprland running what the files say). Pruning old
+  config copies no longer deletes the settings backups kept in the same folder. There
+  is no switch to skip the reload check; the tests run against a stand-in Hyprland.
+  **Rooms outlive their apps:** a missing file manager's folder opens in the installed
+  one (Nautilus → Folio), Folio windows are captured with their folder, bare Electron
+  runtimes are started through the app's desktop entry, and every launch reports
+  `{"started", "skipped", "late"}` so the widget can say what didn't open. **Reopen
+  apps** tops up a profile already on the bar; a window whose folder can't be read no
+  longer causes a second copy. **Backups:** Restore asks first, Import/Restore report
+  their real result, **Undo** puts back exactly what was there (`ws-settings undo`),
+  named cards are kept aside before a reset, and the file chooser no longer blocks the
+  write queue. **Setup tab** for Hyprland integration, Backup and the log. Fixes: the
+  editor reloads when pointed at another card while open (it could save one card's
+  label onto another); deleting a room or profile takes two presses; a profile's
+  confirm row can't move to another profile; cards closed for a profile keep their
+  label until their apps are gone; status answers are matched by content, not line
+  number; **+** with ten cards says so; a window drop is confirmed only for a real
+  window; a room's placeholder name ("Workspace 3") isn't put on the card it opens on.
 - **1.20.1**: Every animation now follows the Omarchy plugin motion rules: durations go
   through `Style.duration`, so **`omarchy toggle animations`** turns them all off;
   ease-out curves only (no overshoot or ease-in); nothing grows from far below its size

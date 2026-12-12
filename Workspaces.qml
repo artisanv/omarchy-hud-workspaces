@@ -252,12 +252,25 @@ BarWidget {
     return { key: String(key), value: v }
   }
 
-  function persist(steps) {
-    if (!root.bar) return
+  // `done(code, stdout, stderr)`, if given, runs once the step has finished,
+  // so a caller can say what happened instead of assuming it worked.
+  function persist(steps, done) {
+    if (!root.bar) {
+      if (done) done(1, "", "The widget isn't on a bar.")
+      return
+    }
     var list = Array.isArray(steps) ? steps : [steps]
     if (list.length === 0) return
-    root.writeQueue = root.writeQueue.concat([list])
+    root.writeQueue = root.writeQueue.concat([{ steps: list, done: done || null }])
     root.pumpWrites()
+  }
+
+  property var writeDone: null
+
+  function finishWrite(code, out, err) {
+    var done = root.writeDone
+    root.writeDone = null
+    if (done) done(code, out, err)
   }
 
   function pumpWrites() {
@@ -266,16 +279,19 @@ BarWidget {
       if (root.backupPending) root.writeBackup()
       return
     }
-    var steps = root.writeQueue[0]
+    var steps = root.writeQueue[0].steps
+    root.writeDone = root.writeQueue[0].done
     root.writeQueue = root.writeQueue.slice(1)
     root.backupPending = true
     var sets = steps.filter(function(x) { return typeof x === "object" })
     var cmds = steps.filter(function(x) { return typeof x === "string" })
     if (sets.length > 0 && !root.writeSettings(sets)) {
+      root.finishWrite(1, "", "The settings couldn't be written.")
       Qt.callLater(root.pumpWrites)
       return
     }
     if (cmds.length === 0) {
+      root.finishWrite(0, "", "")
       Qt.callLater(root.pumpWrites)
       return
     }
@@ -330,12 +346,15 @@ BarWidget {
 
   Process {
     id: shellWriter
+    stdout: StdioCollector { id: shellWriterOut; waitForEnd: true }
     stderr: StdioCollector {
+      id: shellWriterErr
       waitForEnd: true
       onStreamFinished: if (String(text).trim() !== "") root.logLine("shell.json write: " + String(text).trim())
     }
     onExited: function(code) {
       if (code !== 0) root.logLine("shell.json write exited " + code)
+      root.finishWrite(code, String(shellWriterOut.text), String(shellWriterErr.text))
       Qt.callLater(root.pumpWrites)
     }
   }
@@ -388,13 +407,20 @@ BarWidget {
   property string integrationNotice: ""
   // Window drop wanted by the next Install (the toggle, before installing).
   property bool dropChoice: true
-  readonly property string testedHyprland: "0.56"
+  readonly property var testedHyprland: ["0.56", "0.57"]
   readonly property bool hyprUntested: root.hyprVersion !== "" &&
-    root.hyprVersion.replace(/^v/, "").split(".").slice(0, 2).join(".") !== root.testedHyprland
+    root.testedHyprland.indexOf(root.hyprVersion.replace(/^v/, "").split(".").slice(0, 2).join(".")) === -1
   property bool warnAfterCheck: false
 
+  // A refresh asked for while one is running runs right after it, so the
+  // panel never keeps a state from before the last change.
+  property bool statusAgain: false
+
   function refreshStatus(warn) {
-    if (statusProc.running) return
+    if (statusProc.running) {
+      root.statusAgain = true
+      return
+    }
     root.warnAfterCheck = warn === true
     statusProc.command = ["bash", "-c",
       '"$1" status; "$2" status; hyprctl version -j 2>/dev/null | jq -r .tag',
@@ -407,11 +433,34 @@ BarWidget {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
+        // Each answer is recognised by what it holds, not by its line
+        // number: a helper that printed nothing can't shift the others.
         var lines = String(text).split("\n")
-        try { root.integration = JSON.parse(lines[0]) } catch (e) { root.integration = ({}) }
-        try { root.settingsState = JSON.parse(lines[1]) } catch (e) { root.settingsState = ({}) }
-        root.hyprVersion = String(lines[2] || "").trim()
-        if (root.warnAfterCheck) root.warnIfBroken()
+        var integration = { unavailable: true }
+        var settingsState = {}
+        var version = ""
+        for (var i = 0; i < lines.length; i++) {
+          var line = lines[i].trim()
+          if (line === "" || line === "null") continue
+          if (line.charAt(0) !== "{") {
+            if (/^v?[0-9]+(\.[0-9]+){1,3}/.test(line)) version = line.slice(0, 32)
+            continue
+          }
+          var obj = null
+          try { obj = JSON.parse(line) } catch (e) { obj = null }
+          if (!obj || typeof obj !== "object") continue
+          if (typeof obj.installed === "boolean") integration = obj
+          else if (typeof obj.entry === "boolean") settingsState = obj
+        }
+        root.integration = integration
+        root.settingsState = settingsState
+        root.hyprVersion = version
+        if (root.statusAgain) {
+          root.statusAgain = false
+          Qt.callLater(function() { root.refreshStatus(false) })
+        } else if (root.warnAfterCheck) {
+          root.warnIfBroken()
+        }
       }
     }
   }
@@ -431,9 +480,9 @@ BarWidget {
     var msgs = []
     var ig = root.integration
     if (ig.everInstalled === true && ig.ok !== true)
-      msgs.push("The Hyprland keys/swipe setup was changed (an update?). Right-click + \u2192 Settings \u2192 Re-apply.")
+      msgs.push("The Hyprland keys/swipe setup was changed (an update?). Right-click + \u2192 Setup \u2192 Re-apply.")
     if (root.settingsState.looksReset === true)
-      msgs.push("Your cards and rooms look reset. Right-click + \u2192 Settings \u2192 Restore backup.")
+      msgs.push("Your cards and rooms look reset. Right-click + \u2192 Setup \u2192 Restore backup.")
     if (msgs.length === 0) return
     var flag = (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/hud-workspaces-warned"
     Quickshell.execDetached(["sh", "-c",
@@ -455,8 +504,12 @@ BarWidget {
     stdout: StdioCollector { id: setupOut; waitForEnd: true }
     stderr: StdioCollector { id: setupErr; waitForEnd: true }
     onExited: function(code) {
-      var out = String(code === 0 ? setupOut.text : setupErr.text).trim().split("\n")[0]
-      root.integrationNotice = out !== "" ? out : (code === 0 ? "Done." : "Failed (see the log).")
+      // ws-setup only exits 0 once Hyprland confirmed the change; anything
+      // else is shown as it was reported (first line), never as "done".
+      var out = String(code === 0 ? setupOut.text : setupErr.text).trim().split("\n")[0].slice(0, 300)
+      root.integrationNotice = out !== "" ? out
+        : (code === 0 ? "Done, and confirmed by Hyprland." : "Failed; nothing was changed (see the log).")
+      if (code !== 0) root.logLine("ws-setup exited " + code + ": " + out)
       root.refreshStatus(false)
     }
   }
@@ -481,17 +534,76 @@ BarWidget {
     }
   }
 
+  // Import, restore and undo replace saved cards, rooms and profiles.
+  // ws-settings first keeps what is there now (so Undo can put it back),
+  // and the notice comes from how the command really ended.
+  function settingsReplaced(what) {
+    return function(code, out, err) {
+      var first = String(code === 0 ? out : err).trim().split("\n")[0].slice(0, 200)
+      if (code === 0) root.backupNotice = (first !== "" ? first : what + " done.") + " Undo puts back what you had."
+      else root.backupNotice = first !== "" ? first : what + " failed; nothing was changed. See the log."
+      if (code !== 0) root.logLine(what.toLowerCase() + " failed (exit " + code + ")")
+      root.refreshStatus(false)
+    }
+  }
+
+  function applyAfter(command) {
+    return command + " && { " + Util.shellQuote(root.stepScript) + " apply; true; }"
+  }
+
+  // The chooser runs on its own, outside the write queue: saves made while
+  // it is open aren't held up behind it.
   function importSettings() {
+    if (importChooser.running) return
     // The panel would sit on top of the file chooser.
     root.settingsOpen = false
-    root.persist('f=$(omarchy-file-select --title "Import HUD Workspaces settings" --extensions "json") || exit 0; ' +
-      Util.shellQuote(root.settingsScript) + ' import "$f" && ' + Util.shellQuote(root.stepScript) + " apply")
+    importChooser.running = true
+  }
+
+  Process {
+    id: importChooser
+    command: ["omarchy-file-select", "--title", "Import HUD Workspaces settings", "--extensions", "json"]
+    stdout: StdioCollector { id: importChooserOut; waitForEnd: true }
+    onExited: function(code) {
+      var path = String(importChooserOut.text).split("\n")[0].trim()
+      if (code !== 0 || path === "") return
+      root.backupNotice = "Importing\u2026"
+      root.panelTab = "setup"
+      root.settingsOpen = true
+      root.persist(root.applyAfter(Util.shellQuote(root.settingsScript) + " import " + Util.shellQuote(path)),
+        root.settingsReplaced("Import"))
+    }
+  }
+
+  // Restore asks first: one press says what it will replace, the next does it.
+  property bool restoreArmed: false
+
+  Timer {
+    id: restoreDisarm
+    interval: 8000
+    onTriggered: {
+      root.restoreArmed = false
+      if (root.backupNotice.indexOf("Press Confirm") !== -1) root.backupNotice = ""
+    }
   }
 
   function restoreSettings() {
+    if (!root.restoreArmed) {
+      root.restoreArmed = true
+      restoreDisarm.restart()
+      root.backupNotice = "This replaces your cards, rooms and profiles with the backup from " +
+        String(root.settingsState.backup || "") + ". Press Confirm restore to go ahead."
+      return
+    }
+    root.restoreArmed = false
+    restoreDisarm.stop()
     root.backupNotice = "Restoring\u2026"
-    root.persist(Util.shellQuote(root.settingsScript) + " restore && " + Util.shellQuote(root.stepScript) + " apply")
-    Qt.callLater(function() { root.refreshStatus(false) })
+    root.persist(root.applyAfter(Util.shellQuote(root.settingsScript) + " restore"), root.settingsReplaced("Restore"))
+  }
+
+  function undoSettings() {
+    root.backupNotice = "Putting it back\u2026"
+    root.persist(root.applyAfter(Util.shellQuote(root.settingsScript) + " undo"), root.settingsReplaced("Undo"))
   }
 
   // A Lua string literal. The one escaper for everything sent to
@@ -927,6 +1039,15 @@ BarWidget {
 
   property int editingId: -1
   property var editingAnchor: null
+  // The card whose name, emoji and colour the editor's fields hold now.
+  property int draftLoadedFor: -1
+  // The editor can be pointed at another card while it is open (a
+  // right-click on a second card): everything shown is reloaded for that
+  // card, so Save can never write one card's name and colour onto another.
+  onEditingIdChanged: {
+    if (renamePopup.open && root.editingId >= 0 && root.draftLoadedFor !== root.editingId) renamePopup.loadDraft()
+    if (root.editingId < 0) Qt.callLater(root.syncBar)
+  }
 
   // Double-click a card to edit its name, emoji and colour.
   function startRename(id, anchorItem) {
@@ -1454,7 +1575,9 @@ BarWidget {
     }
     var labels = JSON.parse(JSON.stringify(root.labels))
     var entry = {}
-    if (room.name) entry.name = String(room.name)
+    // "Workspace 3" is what an unnamed card's room is called in the list,
+    // not a name to put on whichever workspace it opens on.
+    if (room.name && !/^Workspace \d+$/.test(String(room.name))) entry.name = String(room.name)
     if (root.validIcon(room.icon) !== "") {
       entry.icon = root.validIcon(room.icon)
       if (room.iconTint === true) entry.iconTint = true
@@ -1472,10 +1595,42 @@ BarWidget {
     root.persistAll(order, hidden, labels)
     root.roomNotice = ""
     root.settingsOpen = false
-    root.launchRooms([{ ws: id, apps: room.apps || [] }])
+    root.launchRooms([{ ws: id, apps: room.apps || [] }], "room")
+  }
+
+  // Deleting a room or profile takes two presses: the first turns the
+  // button into "Delete?" for a few seconds.
+  property string armedDelete: ""
+
+  function armDelete(key) {
+    root.armedDelete = key
+    disarmDelete.restart()
+  }
+
+  Timer {
+    id: disarmDelete
+    interval: 4000
+    onTriggered: root.armedDelete = ""
+  }
+
+  // What Open will start, word for word: the saved commands, not the app
+  // names shown in the list (which come from the window class).
+  function roomCommands(room) {
+    var raw = room && room.apps ? room.apps : []
+    var lines = []
+    for (var i = 0; i < (raw.length || 0) && lines.length < 12; i++) {
+      var argv = raw[i] && raw[i].argv ? raw[i].argv : null
+      var words = []
+      for (var a = 0; argv && a < (argv.length || 0); a++) words.push(String(argv[a]))
+      if (words.length === 0 && raw[i] && typeof raw[i].cmd === "string") words = [raw[i].cmd]
+      if (words.length > 0) lines.push(words.join(" ").slice(0, 160))
+    }
+    if (lines.length === 0) return "No apps: opens just the card"
+    return "Starts:\n" + lines.join("\n")
   }
 
   function deleteRoom(index) {
+    root.armedDelete = ""
     var list = root.rooms.slice()
     var gone = list.splice(index, 1)
     root.persistRooms(list)
@@ -1495,8 +1650,9 @@ BarWidget {
       var short = cls.split(".").pop()
       var label = short.charAt(0).toUpperCase() + short.slice(1)
       var cwd = String(a.cwd || "")
-      if (cwd && cwd !== home && /term|alacritty|kitty|foot|ghostty|wezterm|konsole/i.test(cls))
-        label += " (" + cwd.split("/").pop() + ")"
+      var folder = root.appFolder(a) || cwd
+      if (folder && folder !== home && /term|alacritty|kitty|foot|ghostty|wezterm|konsole|folio|nautilus|thunar|nemo|dolphin/i.test(cls))
+        label += " (" + folder.split("/").pop() + ")"
       return label
     }).join(" \u00b7 ")
   }
@@ -1667,10 +1823,18 @@ BarWidget {
       var want = root.savedAppKeys(raw[i])
       var folder = root.appFolder(raw[i])
       var k = -1
-      for (var w = 0; w < have.length && k === -1; w++) {
-        if (folder !== "" && have[w].folder !== folder) continue
-        for (var x = 0; x < want.length; x++) {
-          if (have[w].keys.indexOf(want[x]) !== -1) { k = w; break }
+      // First a window in the saved folder; failing that, one whose folder
+      // couldn't be read (a terminal whose title a program has set): it may
+      // well be the one, and a second copy of it helps nobody. A window
+      // known to be in another folder never counts.
+      for (var pass = 0; pass < 2 && k === -1; pass++) {
+        if (pass === 1 && folder === "") break
+        for (var w = 0; w < have.length && k === -1; w++) {
+          if (pass === 0 && folder !== "" && have[w].folder !== folder) continue
+          if (pass === 1 && have[w].folder !== "") continue
+          for (var x = 0; x < want.length; x++) {
+            if (have[w].keys.indexOf(want[x]) !== -1) { k = w; break }
+          }
         }
       }
       if (k !== -1) have.splice(k, 1)
@@ -1682,7 +1846,8 @@ BarWidget {
   // Terminals and file managers: the folder is what they show, so it is
   // part of what makes a saved one "the same app".
   readonly property string homeDir: Quickshell.env("HOME") || ""
-  readonly property var folderApps: /^(org\.gnome\.nautilus|nautilus|org\.gnome\.terminal|gnome-terminal|gnome-terminal-server|org\.gnome\.console|kgx|foot|footclient|alacritty|kitty|ghostty|com\.mitchellh\.ghostty|konsole|org\.kde\.konsole|wezterm|org\.wezfurlong\.wezterm|xterm|st|thunar|nemo|dolphin|org\.kde\.dolphin|pcmanfm)$/
+  readonly property var fileManagers: /^(folio|org\.gnome\.nautilus|nautilus|thunar|nemo|dolphin|org\.kde\.dolphin|pcmanfm|pcmanfm-qt|caja)$/
+  readonly property var folderApps: /^(folio|caja|pcmanfm-qt|org\.gnome\.nautilus|nautilus|org\.gnome\.terminal|gnome-terminal|gnome-terminal-server|org\.gnome\.console|kgx|foot|footclient|alacritty|kitty|ghostty|com\.mitchellh\.ghostty|konsole|org\.kde\.konsole|wezterm|org\.wezfurlong\.wezterm|xterm|st|thunar|nemo|dolphin|org\.kde\.dolphin|pcmanfm)$/
 
   // The folder a saved or captured app was in, if it is folder-bound (see
   // folderApps), else "". Read from its command first (Nautilus
@@ -1696,7 +1861,12 @@ BarWidget {
     var prog = argv.length > 0 ? argv[0].split("/").pop().toLowerCase() : ""
     var n = argv.indexOf("--new-window")
     if (prog === "nautilus" && n !== -1 && n + 1 < argv.length) return root.cleanFolder(argv[n + 1])
+    // `folio <folder>` (and the other file managers started that way).
+    if (root.fileManagers.test(prog) && argv.length === 2 && argv[1].charAt(0) === "/") return root.cleanFolder(argv[1])
     if (!root.folderApps.test(String(app["class"] || "").toLowerCase()) && !root.folderApps.test(prog)) return ""
+    // Folio opens at Home whatever folder it is started in: without a
+    // folder in its command, the folder it showed isn't known.
+    if (prog === "folio" || String(app["class"] || "").toLowerCase() === "folio") return ""
     return root.cleanFolder(app.cwd)
   }
 
@@ -1716,6 +1886,9 @@ BarWidget {
     var out = [n]
     var last = n.split(/[.\/]/).pop()
     if (last && last !== n) out.push(last)
+    // Any file manager showing the folder counts: a room saved with
+    // Nautilus is "open" when Files (Folio) shows that folder.
+    if (root.fileManagers.test(n) || root.fileManagers.test(last)) out.push("a-file-manager")
     return out
   }
 
@@ -1743,6 +1916,10 @@ BarWidget {
 
   function persistProfiles(list) {
     root.localProfiles = list
+    // Rows move when the list changes: a question or a delete that was
+    // waiting on one row must not end up on another profile.
+    root.profileConfirm = -1
+    root.armedDelete = ""
     if (!root.bar) return
     root.persist(root.barSet("profiles", JSON.stringify(list)))
   }
@@ -1797,21 +1974,26 @@ BarWidget {
   // Rooms go to ws-room on stdin, not as arguments, so their folders and
   // commands never show up in `ps`. While it runs (until the apps are up or
   // it gives up), profiles can't be opened again.
-  function launchRooms(deck) {
+  function launchRooms(deck, kind) {
     if (profileLauncher.running) {
       // A room opened while a profile is still starting: run it on its own.
-      var extra = launcherComponent.createObject(root, { payload: JSON.stringify(deck) })
+      var extra = launcherComponent.createObject(root, { payload: JSON.stringify(deck), kind: kind || "room" })
       if (extra) extra.running = true
       return
     }
+    profileLauncher.kind = kind || "room"
     profileLauncher.payload = JSON.stringify(deck)
     profileLauncher.running = true
   }
 
   component RoomLauncher: Process {
     property string payload: ""
+    property string kind: "room"
+    // ws-room's last line: {"started": n, "skipped": n, "late": n}.
+    function report() { return String(launchOut.text) }
     command: [root.roomScript, "launch-deck", "-"]
     stdinEnabled: true
+    stdout: StdioCollector { id: launchOut; waitForEnd: true }
     onStarted: {
       write(payload + "\n")
       payload = ""
@@ -1820,16 +2002,53 @@ BarWidget {
 
   RoomLauncher {
     id: profileLauncher
-    onExited: function(code) {
-      if (code !== 0) root.logLine("room launch exited " + code)
-    }
+    onExited: function(code) { root.launchDone(code, report(), kind) }
   }
 
   Component {
     id: launcherComponent
     RoomLauncher {
-      onExited: destroy()
+      onExited: function(code) {
+        root.launchDone(code, report(), kind)
+        destroy()
+      }
     }
+  }
+
+  // Say so when a room or profile didn't come back whole, instead of
+  // leaving it to be noticed: in the panel, in the log and as a desktop
+  // notice (counts only; names and folders stay out of process arguments).
+  function launchDone(code, text, kind) {
+    var lines = String(text).trim().split("\n")
+    var sum = null
+    try { sum = JSON.parse(lines[lines.length - 1]) } catch (e) { sum = null }
+    if (!sum || typeof sum !== "object") sum = null
+    function count(v) { var n = Number(v); return isFinite(n) && n > 0 ? Math.floor(n) : 0 }
+    var started = sum ? count(sum.started) : 0
+    var skipped = sum ? count(sum.skipped) : 0
+    var late = sum ? count(sum.late) : 0
+    if (code === 0 && sum !== null && skipped === 0 && late === 0) {
+      if (kind === "profile" && root.profileNotice.indexOf("Starting ") === 0) root.profileNotice = ""
+      return
+    }
+    var msg
+    if (code !== 0 || sum === null) {
+      msg = "The apps couldn't be started."
+    } else {
+      var parts = []
+      if (skipped > 0) parts.push(skipped + (skipped === 1 ? " app" : " apps") + " couldn't be started (not installed any more?)")
+      if (late > 0) parts.push(late + (late === 1 ? " window" : " windows") + " didn't show up in time")
+      msg = parts.join(" and ") + "."
+      msg = msg.charAt(0).toUpperCase() + msg.slice(1)
+    }
+    var where = " Details: " + root.logFile.replace(root.homeDir, "~")
+    root.logLine("launch (" + kind + ") exit " + code + ": started " + started + ", skipped " + skipped + ", late " + late)
+    if (kind === "profile") root.profileNotice = msg + where
+    else root.roomNotice = msg + where
+    // A profile none of whose apps started isn't open: let Open be pressed again.
+    if (kind === "profile" && started === 0 && (code !== 0 || sum === null || skipped > 0)) root.setActiveProfile("", [])
+    Quickshell.execDetached(["notify-send", "-a", "HUD Workspaces", "HUD Workspaces",
+      msg + " Right-click + on the bar for details."])
   }
 
   Process {
@@ -2003,6 +2222,11 @@ BarWidget {
     if (others !== "keep" && busy.length > 0) {
       var pending = JSON.parse(JSON.stringify(root.pendingDeletes))
       for (var c = 0; c < busy.length; c++) {
+        // The card stays readable until its last window is gone (then
+        // finishDelete drops the label); an app that refuses to close keeps
+        // its card as it was.
+        if (root.labels[String(busy[c])] && labels[String(busy[c])] === undefined)
+          labels[String(busy[c])] = root.labels[String(busy[c])]
         var wins = root.toplevelsOf(busy[c])
         for (var w = 0; w < wins.length; w++) {
           root.dispatch("hl.dsp.window.close({ window = " + root.luaQuote("address:" + root.hexAddress(wins[w])) + " })")
@@ -2054,16 +2278,48 @@ BarWidget {
 
   function launchProfile(plan, open) {
     var deck = []
+    var apps = 0
     for (var d = 0; d < plan.ids.length; d++) {
       var id = plan.ids[d]
-      deck.push({ ws: id, apps: plan.slots[d] > 0
+      var list = plan.slots[d] > 0
         ? root.missingApps(plan.rooms[d], id, open !== null && plan.probe.indexOf(id) !== -1 ? open[String(id)] : null)
-        : (plan.rooms[d].apps || []) })
+        : (plan.rooms[d].apps || [])
+      apps += list.length || 0
+      // Topping up: only the cards that miss something, and stay where you are.
+      if (plan.topUp !== true || (list.length || 0) > 0) deck.push({ ws: id, apps: list })
     }
-    if (deck.length > 0) root.launchRooms(deck)
+    if (plan.topUp === true) {
+      root.profileNotice = apps === 0 ? "Everything in \u201c" + plan.name + "\u201d is already open."
+        : "Starting " + apps + (apps === 1 ? " app" : " apps") + " of \u201c" + plan.name + "\u201d\u2026"
+      if (apps === 0) return
+    }
+    if (deck.length > 0) root.launchRooms(deck, "profile")
+  }
+
+  // A profile that is already on the bar: start whichever of its apps
+  // aren't open (closed since, or never came up). The bar isn't touched.
+  function reopenProfile(index) {
+    var p = root.profiles[index]
+    if (!p || root.profileBusy || !root.profileOnBar(p)) return
+    var rooms = []
+    for (var r = 0; r < (p.rooms.length || 0); r++) rooms.push(p.rooms[r])
+    var slots = root.profileSlots(p)
+    var plan = { ids: slots.slice(), rooms: rooms, slots: slots, probe: [], topUp: true, name: String(p.name) }
+    for (var d = 0; d < slots.length; d++) {
+      if (root.toplevelsOf(slots[d]).length > 0 && (rooms[d].apps || []).length > 0) plan.probe.push(slots[d])
+    }
+    root.profileNotice = "Checking what is open\u2026"
+    if (plan.probe.length === 0) {
+      root.launchProfile(plan, null)
+      return
+    }
+    root.pendingOpen = plan
+    openCapture.command = [root.roomScript, "capture-deck"].concat(plan.probe.map(String))
+    openCapture.running = true
   }
 
   function deleteProfile(index) {
+    root.armedDelete = ""
     var list = root.profiles.slice()
     var gone = list.splice(index, 1)
     root.persistProfiles(list)
@@ -2585,10 +2841,6 @@ BarWidget {
   }
 
   function applyWorkspaceDrop(id, address) {
-    root.dropFlash = id
-    flash.restart()
-    dropIndicator.showFor(id)
-
     // Keep the 0x prefix: Hyprland's `address:` selector does not match
     // without it. Drop anything that isn't hex.
     var hex = String(address).toLowerCase()
@@ -2600,6 +2852,11 @@ BarWidget {
       if ((ch >= "0" && ch <= "9") || (ch >= "a" && ch <= "f")) digits += ch
     }
     if (digits.length === 0) return
+
+    // Only now, with a real window to move, show the drop as taken.
+    root.dropFlash = id
+    flash.restart()
+    dropIndicator.showFor(id)
 
     // Hyprland 0.56 routes `hyprctl dispatch` through the Lua bindings, so the
     // classic `movetoworkspace N,address:0x...` string is not valid there.
@@ -3283,7 +3540,6 @@ BarWidget {
   readonly property bool hasStack: root.stackIds.length > 0
   onCardLayoutChanged: root.syncBar()
   onHasStackChanged: if (!root.hasStack) root.stackOpen = false
-  onEditingIdChanged: if (root.editingId < 0) Qt.callLater(root.syncBar)
   onDragIdChanged: if (root.dragId < 0) Qt.callLater(root.syncBar)
 
   function syncBar() {
@@ -3504,7 +3760,15 @@ BarWidget {
       ? editColumn.implicitHeight : deleteColumn.implicitHeight)
 
     onOpenChanged: {
-      if (!open) return
+      if (!open) {
+        root.draftLoadedFor = -1
+        return
+      }
+      if (root.draftLoadedFor !== root.editingId) renamePopup.loadDraft()
+    }
+
+    function loadDraft() {
+      root.draftLoadedFor = root.editingId
       // Reopened while its apps are still closing: show that, not the editor.
       root.editMode = root.deleteLandings[String(root.editingId)] !== undefined ? "moving"
         : root.pendingDeletes[String(root.editingId)] !== undefined ? "closing"
@@ -4353,6 +4617,7 @@ BarWidget {
             { key: "settings", name: "Settings" },
             { key: "rooms", name: "Rooms" },
             { key: "profiles", name: "Profiles" },
+            { key: "setup", name: "Setup" },
             { key: "guide", name: "How to use" },
             { key: "about", name: "About" }
           ]
@@ -4376,6 +4641,7 @@ BarWidget {
         contentWidth: width
         contentHeight: root.panelTab === "rooms" ? roomsColumn.implicitHeight
           : root.panelTab === "profiles" ? profilesColumn.implicitHeight
+          : root.panelTab === "setup" ? setupColumn.implicitHeight
           : root.panelTab === "guide" ? guideColumn.implicitHeight
           : root.panelTab === "about" ? aboutColumn.implicitHeight
           : settingsColumn.implicitHeight
@@ -4646,8 +4912,34 @@ BarWidget {
         onClicked: root.saveSetting("resetOnBoot", !root.resetOnBoot, true)
       }
 
-      SectionTitle {
+      Row {
         topPadding: Style.space(4)
+        spacing: Style.space(6)
+
+        Button {
+          text: "Preview"
+          onClicked: {
+            root.settingsOpen = false
+            Quickshell.execDetached([root.stepScript, "preview"])
+          }
+        }
+
+        Button {
+          text: "Close"
+          onClicked: root.settingsOpen = false
+        }
+      }
+    }
+
+    // Setup: the two things that reach outside the widget (the Hyprland
+    // config and the saved settings), away from the everyday preferences.
+    Column {
+      id: setupColumn
+      visible: root.panelTab === "setup"
+      width: parent.width
+      spacing: Style.space(8)
+
+      SectionTitle {
         text: "Hyprland integration"
       }
 
@@ -4655,21 +4947,25 @@ BarWidget {
         width: parent.width
         text: {
           var ig = root.integration
+          if (ig.unavailable === true) return "\u26A0 Couldn't check the setup (ws-setup gave no answer; are jq and hyprctl installed?)."
           if (ig.installed === undefined) return "Checking\u2026"
+          if (ig.ok === true && ig.active === false)
+            return "\u26A0 Set up, but Hyprland isn't running it yet. Re-apply reloads it and checks."
           if (ig.ok === true) return "\u2713 Set up: number keys and swipe follow the bar" +
             (ig.drop ? ", window drop on." : ", window drop off.")
           if (ig.legacy === true) return "Set up by hand (older README snippets). Install moves them into one managed file you can undo."
           if (ig.installed === true) return "\u26A0 Changed since it was set up (an update?). Re-apply puts it back."
           return "Not set up: Super+number and swipe use workspace numbers. Install edits ~/.config/hypr (backed up first)."
         }
-        color: root.integration.ok === true ? Color.foreground
-          : root.integration.installed === true ? Color.urgent : Util.alpha(Color.foreground, 0.75)
+        color: root.integration.ok === true && root.integration.active !== false ? Color.foreground
+          : root.integration.installed === true || root.integration.unavailable === true ? Color.urgent
+          : Util.alpha(Color.foreground, 0.75)
       }
 
       BodyText {
         visible: root.hyprUntested
         width: parent.width
-        text: "Tested with Hyprland " + root.testedHyprland + "; you have " + root.hyprVersion + ". If switching or rooms misbehave, check the log (~/.local/state/hud-workspaces/log)."
+        text: "Tested with Hyprland " + root.testedHyprland.join(" and ") + "; you have " + root.hyprVersion + ". If switching or rooms misbehave, check the log (~/.local/state/hud-workspaces/log)."
         color: Color.urgent
       }
 
@@ -4693,8 +4989,9 @@ BarWidget {
         spacing: Style.space(6)
 
         Button {
-          text: root.integration.installed === true && root.integration.ok !== true ? "Re-apply"
+          text: root.integration.installed === true && (root.integration.ok !== true || root.integration.active === false) ? "Re-apply"
             : root.integration.installed === true ? "Reinstall" : "Install"
+          enabled: !setupProc.running && root.integration.installed !== undefined
           onClicked: {
             var drop = root.integration.installed === true ? root.integration.drop !== false : root.dropChoice
             root.runSetup(drop ? ["install"] : ["install", "--no-drop"])
@@ -4705,6 +5002,7 @@ BarWidget {
           visible: root.integration.installed === true || root.integration.legacy === true
           text: "Remove"
           foreground: Color.urgent
+          enabled: !setupProc.running
           onClicked: root.runSetup(["remove"])
         }
       }
@@ -4737,8 +5035,16 @@ BarWidget {
 
         Button {
           visible: !!root.settingsState.backup
-          text: "Restore backup"
+          text: root.restoreArmed ? "Confirm restore" : "Restore backup"
+          foreground: root.restoreArmed ? Color.urgent : Color.foreground
           onClicked: root.restoreSettings()
+        }
+
+        Button {
+          visible: root.settingsState.undo === true
+          text: "Undo"
+          tooltipText: "Puts back the cards, rooms and profiles you had before the last import or restore"
+          onClicked: root.undoSettings()
         }
 
         Button {
@@ -4759,15 +5065,25 @@ BarWidget {
         color: Color.accent
       }
 
-      Row {
+      SectionTitle {
         topPadding: Style.space(4)
+        text: "Troubleshooting"
+      }
+
+      BodyText {
+        width: parent.width
+        text: "Anything that didn't work (an app that couldn't be started, a refused change) is written to the log, with the time."
+        color: Util.alpha(Color.foreground, 0.75)
+      }
+
+      Row {
         spacing: Style.space(6)
 
         Button {
-          text: "Preview"
+          text: "Open log"
           onClicked: {
             root.settingsOpen = false
-            Quickshell.execDetached([root.stepScript, "preview"])
+            Quickshell.execDetached(["xdg-open", root.logFile])
           }
         }
 
@@ -4876,13 +5192,19 @@ BarWidget {
 
             Button {
               text: "Open"
+              tooltipText: root.roomCommands(roomRow.modelData)
               onClicked: root.openRoom(roomRow.index)
             }
 
             Button {
-              text: "\u2715"
+              readonly property bool armed: root.armedDelete === "room:" + roomRow.index
+              text: armed ? "Delete?" : "\u2715"
+              tooltipText: armed ? "Press again to delete this room" : "Delete this room"
               foreground: Color.urgent
-              onClicked: root.deleteRoom(roomRow.index)
+              onClicked: {
+                if (armed) root.deleteRoom(roomRow.index)
+                else root.armDelete("room:" + roomRow.index)
+              }
             }
           }
         }
@@ -5029,18 +5351,26 @@ BarWidget {
 
                 Button {
                   text: root.profileBusy ? "Opening\u2026"
-                    : root.profileOnBar(profileRow.modelData) ? "On"
+                    : root.profileOnBar(profileRow.modelData) ? "Reopen apps"
                     : root.profilePartial(profileRow.modelData) ? "Restore" : "Open"
-                  enabled: !root.profileBusy && !root.profileOnBar(profileRow.modelData)
-                  tooltipText: root.profileOnBar(profileRow.modelData) ? "Already open on the bar"
+                  enabled: !root.profileBusy
+                  tooltipText: root.profileOnBar(profileRow.modelData) ? "On the bar already: starts any of its apps that aren't open"
                     : root.profilePartial(profileRow.modelData) ? "Brings back only the cards you deleted" : ""
-                  onClicked: root.requestProfile(profileRow.index)
+                  onClicked: {
+                    if (root.profileOnBar(profileRow.modelData)) root.reopenProfile(profileRow.index)
+                    else root.requestProfile(profileRow.index)
+                  }
                 }
 
                 Button {
-                  text: "\u2715"
+                  readonly property bool armed: root.armedDelete === "profile:" + profileRow.index
+                  text: armed ? "Delete?" : "\u2715"
+                  tooltipText: armed ? "Press again to delete this profile" : "Delete this profile"
                   foreground: Color.urgent
-                  onClicked: root.deleteProfile(profileRow.index)
+                  onClicked: {
+                    if (armed) root.deleteProfile(profileRow.index)
+                    else root.armDelete("profile:" + profileRow.index)
+                  }
                 }
               }
             }
@@ -5237,13 +5567,13 @@ BarWidget {
           { q: "I closed an app inside a profile card. How do I get it back?",
             a: "Start it again yourself: while all the profile's cards are on the bar the profile stays On. Delete the card instead and Restore brings it back with its apps." },
           { q: "Where are my settings kept?",
-            a: "In ~/.config/omarchy/shell.json, under the swordfish.workspaces entry, with backups in ~/.config/omarchy/hud-workspaces/backups (Settings \u2192 Backup)." },
+            a: "In ~/.config/omarchy/shell.json, under the swordfish.workspaces entry, with backups in ~/.config/omarchy/hud-workspaces/backups (Setup \u2192 Backup)." },
           { q: "After an update, Super+number or swipe went back to normal.",
-            a: "Updates can rewrite the Hyprland config. Settings \u2192 Hyprland integration \u2192 Re-apply." },
+            a: "Updates can rewrite the Hyprland config. Setup \u2192 Hyprland integration \u2192 Re-apply." },
           { q: "Something doesn't work and nothing says why.",
             a: "Look at ~/.local/state/hud-workspaces/log: failures are written there." },
           { q: "How do I remove it?",
-            a: "Settings \u2192 Hyprland integration \u2192 Remove, then follow \u201cUninstall\u201d in the README next to the plugin." }
+            a: "Setup \u2192 Hyprland integration \u2192 Remove, then follow \u201cUninstall\u201d in the README next to the plugin." }
         ]
 
         Column {
@@ -5971,6 +6301,12 @@ BarWidget {
           return
         }
         var nid = root.nextWorkspaceId()
+        if (nid > 10) {
+          // Cards are workspaces 1-10; an eleventh would never get one.
+          Quickshell.execDetached(["notify-send", "-a", "HUD Workspaces", "HUD Workspaces",
+            "All ten workspaces have a card. Delete one to add another."])
+          return
+        }
         if (root.hiddenSet[nid]) root.unhideWorkspace(nid)
         root.focusWorkspace(nid)
       }

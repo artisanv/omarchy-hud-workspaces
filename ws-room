@@ -18,7 +18,16 @@
 #       or "skip" (nothing is started)
 #
 # A room reopens apps, not their contents: a terminal comes back as a fresh
-# shell in the folder it was in, a browser opens a new window.
+# shell in the folder it was in, a file manager in the folder it showed, a
+# browser opens a new window.
+#
+# Rooms outlive the apps they were saved with. A file manager that is no
+# longer installed (Omarchy moved from Nautilus to Files/Folio) has its
+# folder opened with the file manager that is; an app whose process only
+# shows a bare runtime (Electron apps such as Obsidian) is started through
+# its desktop entry instead. launch and launch-deck end with one line of
+# JSON on stdout: {"started": n, "skipped": n, "late": n} (apps started,
+# apps that couldn't be, windows that never showed up).
 #
 # Rooms are stored commands, so they are treated as data: each app is an
 # argv list (never a shell string), every element is quoted when the app is
@@ -131,6 +140,13 @@ argv_of() {
     [[ -x ${out[0]} ]] || return
   fi
   [[ ${out[0]} == */gnome-terminal-server ]] && { echo '["gnome-terminal"]'; return; }
+  # An Electron app that shows only its runtime (Obsidian): started bare it
+  # would open an empty Electron window, so use its desktop entry.
+  if (( ${#out[@]} == 1 )) && bare_runtime "${out[0]}" && [[ ${class,,} != electron* ]]; then
+    local entry
+    entry=$(desktop_argv "$class")
+    [[ -n $entry ]] && { echo "$entry"; return; }
+  fi
   printf '%s\0' "${out[@]}" | jq -cRs 'split("\u0000") | .[:-1]'
 }
 
@@ -153,6 +169,82 @@ folder_title() {
   [[ $1 == "$HOME" ]] && { echo Home; return; }
   [[ $1 == / ]] && { echo /; return; }
   basename -- "$1"
+}
+
+# File managers this knows how to hand a folder to (`<program> <folder>`),
+# and the window class each one uses.
+file_managers='^(folio|nautilus|thunar|nemo|dolphin|pcmanfm|pcmanfm-qt|caja)$'
+fm_class() {
+  case $1 in
+    nautilus) echo org.gnome.Nautilus ;;
+    dolphin) echo org.kde.dolphin ;;
+    *) echo "$1" ;;
+  esac
+}
+
+# The file manager to use here: the default for folders if it is one of
+# the known ones and installed, else the first known one that is.
+current_file_manager() {
+  local d fm
+  d=$(xdg-mime query default inode/directory 2>/dev/null)
+  d=${d%.desktop}; d=${d##*.}; d=${d,,}
+  for fm in "$d" folio nautilus thunar nemo dolphin pcmanfm pcmanfm-qt caja; do
+    [[ $fm =~ $file_managers ]] && command -v -- "$fm" >/dev/null 2>&1 && { echo "$fm"; return; }
+  done
+}
+
+# The command a desktop entry starts an app with, as a JSON argv, for a
+# window class: the entry named after the class, or one whose
+# StartupWMClass is the class. Field codes (%U, %f, ...) are dropped and
+# nothing is run. Prints nothing when there is no such entry.
+desktop_argv() {
+  local class=$1 d f line
+  [[ $class =~ ^[A-Za-z0-9._-]+$ ]] || return 0
+  command -v python3 >/dev/null 2>&1 || return 0
+  for d in "${XDG_DATA_HOME:-$HOME/.local/share}/applications" /usr/local/share/applications /usr/share/applications; do
+    [[ -d $d ]] || continue
+    f=""
+    [[ -f $d/$class.desktop ]] && f=$d/$class.desktop
+    [[ -n $f ]] || f=$(grep -lsxF -- "StartupWMClass=$class" "$d"/*.desktop 2>/dev/null | head -1)
+    [[ -n $f ]] || continue
+    line=$(awk '/^\[/ { main = ($0 == "[Desktop Entry]") } main && /^Exec=/ { sub(/^Exec=/, ""); print; exit }' "$f")
+    [[ -n $line ]] || continue
+    printf '%s' "${line:0:$max_arg}" | python3 -I -c '
+import json, shlex, sys
+try:
+    words = [w.replace("%%", "%") for w in shlex.split(sys.stdin.read())
+             if not (len(w) == 2 and w[0] == "%" and w[1] != "%")]
+except ValueError:
+    words = []
+if words:
+    print(json.dumps(words))'
+    return 0
+  done
+}
+
+# A runtime on its own says nothing about which app it was running.
+bare_runtime() { [[ ${1##*/} =~ ^electron[0-9]*$ ]]; }
+
+# Folio (Omarchy's Files) titles a window with the folder's name and
+# offers no way to ask for the path, so the folder is worked out from
+# places that name fits: $1 = pid, $2 = window title, then more folders to
+# try. Prints nothing when none fits; the room then opens Folio at Home.
+folio_folder() {
+  local pid=$1 title=$2 c cwd uri
+  shift 2
+  [[ $title == Home ]] && { echo "$HOME"; return; }
+  [[ -n $title ]] || return 0
+  cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null)
+  for c in "$cwd" "$@" "$cwd/$title" "$HOME/$title"; do
+    [[ -n $c && -d $c && $(folder_title "$c") == "$title" ]] && { echo "$c"; return; }
+  done
+  # Folio's own bookmarks.
+  while IFS= read -r uri; do
+    c=${uri#file://}
+    c=$(printf '%b' "${c//%/\\x}")
+    [[ -d $c && $(folder_title "$c") == "$title" ]] && { echo "$c"; return; }
+  done < <(jq -r '.[]?.uri? // empty | strings | select(startswith("file://"))' \
+    "${XDG_CONFIG_HOME:-$HOME/.config}/folio/bookmarks.json" 2>/dev/null | head -200)
 }
 
 capture() {
@@ -185,13 +277,36 @@ capture() {
     done
   done <<<"$wins"
   local -A termused=()
+  # Folders the shells on this workspace sit in: where a Folio window next
+  # to a terminal most likely is.
+  local shelldirs=() k kc
+  while IFS=$'\t' read -r pid class title addr; do
+    [[ $pid =~ ^[0-9]+$ ]] && (( pid > 0 )) || continue
+    [[ $class == folio ]] && continue
+    for k in $(pgrep -P "$pid" 2>/dev/null | head -40); do
+      [[ $(cat "/proc/$k/comm" 2>/dev/null) =~ $shells ]] || continue
+      kc=$(readlink "/proc/$k/cwd" 2>/dev/null)
+      [[ -n $kc ]] && shelldirs+=("$kc")
+    done
+  done <<<"$wins"
+  # Folio windows before terminals, for the same reason as Nautilus ones.
+  local -A ffolder=()
+  while IFS=$'\t' read -r pid class title addr; do
+    [[ $class == folio && $pid =~ ^[0-9]+$ ]] || continue
+    f=$(folio_folder "$pid" "$title" "${shelldirs[@]}")
+    [[ -n $f ]] && { ffolder[$addr]=$f; wsfolders+=("$f"); }
+  done <<<"$wins"
 
   while IFS=$'\t' read -r pid class title addr; do
     [[ $pid =~ ^[0-9]+$ ]] && (( pid > 0 )) || continue
     (( ${#rows[@]} < max_apps )) || { log "capture $ws: more than $max_apps windows, rest skipped"; break; }
     argv=$(argv_of "$pid" "$class")
     [[ -n $argv ]] || continue
-    if [[ $class == org.gnome.Nautilus ]]; then
+    if [[ $class == folio ]]; then
+      # Without a folder it opens at Home, whatever folder it is started in.
+      cwd=${ffolder[$addr]:-}
+      [[ -n $cwd ]] && argv="[\"folio\",$(jstr "$cwd")]"
+    elif [[ $class == org.gnome.Nautilus ]]; then
       cwd=${nfolder[$addr]:-}
       if [[ -n $cwd ]]; then
         argv="[\"nautilus\",\"--new-window\",$(jstr "$cwd")]"
@@ -272,11 +387,28 @@ except ValueError:
   jq -e --argjson max "$max_arg" 'type == "array" and length > 0 and length <= 64
     and all(.[]; type == "string" and length > 0 and length <= $max and (contains("\u0000") | not))' \
     <<<"$argv" >/dev/null || { log "launch $ws: app $i has no usable command, skipped"; return; }
-  local prog
+  local prog class alt dir fm
   prog=$(jq -r '.[0]' <<<"$argv")
+  class=$(jq -r --argjson i "$i" '.[$i].class // "" | strings' <<<"$apps")
+  # Saved as a bare runtime (rooms from before 1.21): its desktop entry.
+  if [[ $(jq 'length' <<<"$argv") == 1 ]] && bare_runtime "$prog" && [[ -n $class && ${class,,} != electron* ]]; then
+    alt=$(desktop_argv "$class")
+    if [[ -n $alt ]]; then argv=$alt; prog=$(jq -r '.[0]' <<<"$argv"); fi
+  fi
   if ! command -v -- "$prog" >/dev/null 2>&1; then
-    log "launch $ws: $prog not found, skipped"
-    return
+    # A file manager that is gone: its folder, in the one that is here.
+    fm=""
+    [[ ${prog##*/} =~ $file_managers ]] && fm=$(current_file_manager)
+    if [[ -z $fm ]]; then
+      log "launch $ws: ${prog##*/} not found, skipped"
+      return
+    fi
+    dir=$(jq -r 'map(select(startswith("/"))) | last // ""' <<<"$argv" 2>/dev/null)
+    [[ -d $dir ]] || dir=$(jq -r --argjson i "$i" '.[$i].cwd // "" | strings' <<<"$apps")
+    [[ -d $dir ]] || dir=$HOME
+    log "launch $ws: ${prog##*/} isn't installed, folder opened with $fm instead"
+    argv=$(jq -cn --arg fm "$fm" --arg dir "$dir" '[$fm, $dir]')
+    prog=$fm
   fi
   if [[ ${prog##*/} == flatpak ]]; then
     jq -e --arg re "$flatpak_id" 'length == 3 and .[1] == "run" and (.[2] | test($re))' \
@@ -288,11 +420,12 @@ except ValueError:
 # Start the apps of one or more rooms, each on its own workspace:
 # $1 = [{ws, apps}]. Switches to the first room's workspace.
 launch_rooms() {
-  local rooms=$1 nrooms r n i cwd class full arg argv
+  local rooms=$1 nrooms r n i cwd class full arg argv saved
+  local started=0 skipped=0 late=0
   nrooms=$(jq 'if type == "array" then length else error end' <<<"$rooms" 2>/dev/null) ||
     { log "launch: rooms are not a list"; exit 1; }
   (( nrooms > 10 )) && { log "launch: $nrooms rooms, only the first 10 started"; nrooms=10; }
-  (( nrooms )) || exit 0
+  (( nrooms )) || { summary 0 0 0; exit 0; }
   ws=$(jq -r '.[0].ws' <<<"$rooms")
   [[ $ws =~ ^[0-9]+$ ]] || { log "launch: bad workspace '$ws'"; exit 1; }
   "$here/ws-step" goto "$ws"
@@ -311,24 +444,33 @@ launch_rooms() {
     local want=()
     for (( i = 0; i < n; i++ )); do
       mapfile -d '' -t argv < <(app_argv "$i")
-      (( ${#argv[@]} )) || continue
+      (( ${#argv[@]} )) || { skipped=$(( skipped + 1 )); continue; }
       cwd=$(jq -r --argjson i "$i" '.[$i].cwd // "" | strings' <<<"$apps")
       class=$(jq -r --argjson i "$i" '.[$i].class // "" | strings' <<<"$apps")
+      # Another file manager stood in: its windows have another class.
+      saved=$(jq -r --argjson i "$i" '.[$i].argv[0]? // "" | strings' <<<"$apps")
+      if [[ ${argv[0]##*/} =~ $file_managers && ${saved##*/} =~ $file_managers && ${argv[0]##*/} != "${saved##*/}" ]]; then
+        class=$(fm_class "${argv[0]##*/}")
+      fi
       [[ -d $cwd ]] || cwd=$HOME
       # Every word quoted: nothing from the room is read as shell syntax.
       full="cd $(printf '%q' "$cwd") && exec"
       for arg in "${argv[@]}"; do full+=" $(printf '%q' "$arg")"; done
       # The rule places apps whose window belongs to the started process;
       # the watcher below catches the rest.
-      printf '/eval hl.exec_cmd(%s, { workspace = %s })' "$(lua_str "$full")" "$(lua_str "$ws silent")" |
-        hypr_send || log "launch $ws: Hyprland refused to start ${argv[0]##*/}"
-      want+=("$class")
+      if printf '/eval hl.exec_cmd(%s, { workspace = %s })' "$(lua_str "$full")" "$(lua_str "$ws silent")" | hypr_send; then
+        started=$(( started + 1 ))
+        [[ -n $class ]] && want+=("$class")
+      else
+        skipped=$(( skipped + 1 ))
+        log "launch $ws: Hyprland refused to start ${argv[0]##*/}"
+      fi
     done
     (( ${#want[@]} )) || continue
     wants=$( { printf '%s\n' "$wants"; printf '%s\n' "${want[@]}" | jq -R . | jq -cs --argjson ws "$ws" '{ws: $ws, left: .}'; } |
       jq -cs '.[0] + [.[1]]')
   done
-  [[ $(jq 'map(.left | length) | add // 0' <<<"$wants") == 0 ]] && exit 0
+  [[ $(jq 'map(.left | length) | add // 0' <<<"$wants") == 0 ]] && { summary "$started" "$skipped" 0; exit 0; }
 
   # Windows that open elsewhere (apps that hand off to an already running
   # copy) are moved onto a room still waiting for that app. A new window
@@ -365,7 +507,12 @@ launch_rooms() {
   done
   [[ $left == 0 ]] || jq -r '.[] | select(.left | length > 0) | "\(.ws) \(.left | length)"' <<<"$wants" |
     while read -r ws n; do log "launch $ws: $n app window(s) never appeared"; done
+  [[ $left =~ ^[0-9]+$ ]] && late=$left
+  summary "$started" "$skipped" "$late"
 }
+
+# The one line launch/launch-deck leave on stdout (counts only).
+summary() { printf '{"started":%d,"skipped":%d,"late":%d}\n' "$1" "$2" "$3"; }
 
 launch() {
   local list

@@ -9,7 +9,10 @@
 #   ws-settings import <file>     apply settings from an exported/backup file
 #   ws-settings restore           import the most recent backup that has your
 #                                 cards or rooms in it
-#   ws-settings status            {"entry": bool, "looksReset": bool, "backup": "<date>"}
+#   ws-settings undo              put back exactly what was there before the
+#                                 last import, restore or undo
+#   ws-settings status            {"entry": bool, "looksReset": bool,
+#                                 "backup": "<date>", "undo": bool}
 #   ws-settings apply             write settings given as one line of JSON on
 #                                 stdin (the widget's fallback writer)
 #
@@ -23,6 +26,12 @@
 # drop the widget's entry and with it every name, colour, room and
 # preference; these copies make that recoverable. Only known keys are
 # imported, each checked for type.
+#
+# Import and restore replace saved data, so they first keep what is there
+# now in backups/before-import.json; if that copy can't be written, nothing
+# is imported. The last named cards are also kept aside
+# (backups/before-reset.json) when a backup would replace them with a bar
+# that has none, as the fresh start after a reboot does.
 
 set -u
 umask 077
@@ -65,6 +74,12 @@ rich() {
     or (parsed(.profiles) // [] | length) > 0' >/dev/null 2>&1
 }
 
+has_labels() {
+  jq -e '
+    def parsed(v): if (v | type) == "string" then (try (v | fromjson) catch null) else v end;
+    (parsed(.labels) // {} | length) > 0' >/dev/null 2>&1
+}
+
 do_backup() {
   local e s
   e=$(entry) || true
@@ -74,6 +89,11 @@ do_backup() {
   # Backups from before 1.16 were created world-readable.
   chmod 700 -- "$dir" "${dir%/*}" 2>/dev/null
   find "$dir" -maxdepth 1 -type f -exec chmod 600 -- {} + 2>/dev/null
+  # Named cards about to be replaced by a bar without any (the fresh start
+  # after a reboot): keep them where Restore can still find them.
+  if [[ -f $dir/latest.json ]] && has_labels <"$dir/latest.json" && ! has_labels <<<"$s"; then
+    cp -f -- "$dir/latest.json" "$dir/before-reset.json" || log "backup: couldn't keep the named cards aside"
+  fi
   printf '%s\n' "$s" >"$dir/latest.json.tmp" && mv -f -- "$dir/latest.json.tmp" "$dir/latest.json"
   # The daily copy only takes customised states, so a wiped entry that
   # still gets written to can't push the last good copy out.
@@ -110,16 +130,20 @@ clean_settings() {
 }
 
 # Merge a settings object (stdin) into the widget's entry in shell.json.
+# With "replace", known settings that the object doesn't hold are removed
+# too, so the entry ends up exactly as the object says (undo).
 # Prints how many settings were written.
 write_settings() {
-  local tmp vals n
+  local tmp vals n replace=false
+  [[ ${1:-} == replace ]] && replace=true
   [[ -n $(entry) ]] || { echo "Add HUD Workspaces to the bar first" >&2; return 1; }
   vals=$(mktemp "${cfg%/*}/.hud-settings.XXXXXX") || return 1
   tmp=$(mktemp "${cfg%/*}/.shell.json.XXXXXX") || { rm -f -- "$vals"; return 1; }
   clean_settings >"$vals" || { rm -f -- "$vals" "$tmp"; return 1; }
   n=$(jq 'length' "$vals")
-  if jq --slurpfile s "$vals" --arg id "$id" \
-      '(.bar.layout[]?[]? | objects | select(.id == $id)) |= (. + $s[0])' "$cfg" >"$tmp" &&
+  if jq --slurpfile s "$vals" --arg id "$id" --argjson known "$known" --argjson replace "$replace" \
+      '(.bar.layout[]?[]? | objects | select(.id == $id)) |=
+        ((if $replace then with_entries(select(.key as $k | $known | has($k) | not)) else . end) + $s[0])' "$cfg" >"$tmp" &&
       [[ -s $tmp ]]; then
     chmod --reference="$cfg" -- "$tmp" 2>/dev/null
     mv -f -- "$tmp" "$cfg"
@@ -131,13 +155,47 @@ write_settings() {
   echo "$n"
 }
 
+# do_import <file> [replace]: nothing is written unless what is there now
+# was first kept for `undo`.
 do_import() {
-  local file=${1:?usage: ws-settings import <file>} n
+  local file=${1:?usage: ws-settings import <file>} how=${2:-} n e keep=$dir/before-import.json
   jq -e 'type == "object"' "$file" >/dev/null 2>&1 ||
     { echo "Not a HUD Workspaces settings file: $file" >&2; exit 1; }
-  n=$(write_settings <"$file") || exit 1
-  log "imported $n settings from $file"
-  echo "Imported $n settings."
+  e=$(entry) || true
+  [[ -n $e ]] || { echo "Add HUD Workspaces to the bar first; nothing was imported." >&2; exit 1; }
+  mkdir -p -- "$dir" && chmod 700 -- "$dir" 2>/dev/null
+  if ! settings_of <<<"$e" >"$keep.tmp" || ! jq -e 'type == "object"' "$keep.tmp" >/dev/null 2>&1; then
+    rm -f -- "${keep:?}.tmp"
+    log "import: couldn't keep a copy of the current settings, nothing imported"
+    echo "Couldn't keep a copy of your current settings; nothing was imported." >&2
+    exit 1
+  fi
+  if ! n=$(write_settings "$how" <"$file"); then
+    rm -f -- "${keep:?}.tmp"
+    log "import from $file failed, nothing changed"
+    echo "The settings couldn't be written; nothing was changed." >&2
+    exit 1
+  fi
+  mv -f -- "$keep.tmp" "$keep"
+  if [[ $how == replace ]]; then
+    log "put back $n settings from $file"
+    echo "Put back $n settings."
+  else
+    log "imported $n settings from $file"
+    echo "Imported $n settings."
+  fi
+}
+
+do_undo() {
+  [[ -f $dir/before-import.json ]] || { echo "Nothing to undo." >&2; exit 1; }
+  # A copy, because the import keeps the current settings under that name.
+  local from
+  from=$(mktemp "$dir/.undo.XXXXXX") || exit 1
+  cp -f -- "$dir/before-import.json" "$from" || { rm -f -- "${from:?}"; exit 1; }
+  ( do_import "$from" replace )
+  local rc=$?
+  rm -f -- "${from:?}"
+  exit $rc
 }
 
 do_apply() {
@@ -147,8 +205,14 @@ do_apply() {
   log "applied $n settings"
 }
 
+# The backup Restore uses: the newest one with named cards (the latest,
+# what was kept aside before a reset, then the daily ones), else the
+# newest with rooms or profiles.
 latest_rich() {
   local f
+  for f in latest.json before-reset.json $(ls -1 -- "$dir" 2>/dev/null | grep -E '^[0-9-]+\.json$' | sort -r); do
+    [[ -f $dir/$f ]] && has_labels <"$dir/$f" && { echo "$dir/$f"; return; }
+  done
   [[ -f $dir/latest.json ]] && rich <"$dir/latest.json" && { echo "$dir/latest.json"; return; }
   for f in $(ls -1 -- "$dir" 2>/dev/null | grep -E '^[0-9-]+\.json$' | sort -r); do
     rich <"$dir/$f" && { echo "$dir/$f"; return; }
@@ -170,8 +234,11 @@ do_status() {
       reset=true
     fi
   fi
-  jq -cn --argjson entry $has --argjson reset $reset --arg backup "$b" \
-    '{entry: $entry, looksReset: $reset, backup: $backup}'
+  # Undo is offered for a day after an import or restore.
+  local undo=false
+  [[ -n $(find "$dir/before-import.json" -mmin -1440 2>/dev/null) ]] && undo=true
+  jq -cn --argjson entry $has --argjson reset $reset --arg backup "$b" --argjson undo $undo \
+    '{entry: $entry, looksReset: $reset, backup: $backup, undo: $undo}'
 }
 
 case $mode in
@@ -182,7 +249,8 @@ case $mode in
     f=$(latest_rich)
     [[ -n $f ]] || { echo "No backup with cards or rooms in $dir" >&2; exit 1; }
     do_import "$f" ;;
+  undo) do_undo ;;
   status) do_status ;;
   apply) do_apply ;;
-  *) echo "usage: ws-settings backup | export [file] | import <file> | restore | status | apply" >&2; exit 2 ;;
+  *) echo "usage: ws-settings backup | export [file] | import <file> | restore | undo | status | apply" >&2; exit 2 ;;
 esac
