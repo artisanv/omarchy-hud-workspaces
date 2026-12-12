@@ -2,6 +2,7 @@ import QtQuick
 import Quickshell
 import Quickshell.Wayland
 import qs.Commons
+import qs.Commons as Commons
 
 // Big workspace-number confirmation for a window dropped on the bar.
 //
@@ -95,9 +96,9 @@ PanelWindow {
         width: box.implicitWidth + Style.space(56)
         height: box.implicitHeight + Style.space(44)
         radius: Style.cornerRadius > 0 ? Style.cornerRadius : Style.space(20)
-        color: Util.alpha(Color.background, 0.82)
+        color: Util.alpha(Commons.Color.background, 0.82)
         border.width: Style.space(1)
-        border.color: Util.alpha(Color.accent, 0.35)
+        border.color: Util.alpha(Commons.Color.accent, 0.35)
 
         // Start hidden; the animation is what brings it up.
         opacity: 0
@@ -112,7 +113,7 @@ PanelWindow {
             textFormat: Text.PlainText
             anchors.horizontalCenter: parent.horizontalCenter
             text: root.workspace === 10 ? "0" : String(root.workspace)
-            color: Color.accent
+            color: Commons.Color.accent
             font.family: Style.font.family
             font.weight: Font.Bold
             font.pixelSize: Math.round(Style.space(150))
@@ -122,7 +123,7 @@ PanelWindow {
             textFormat: Text.PlainText
             anchors.horizontalCenter: parent.horizontalCenter
             text: "workspace"
-            color: Util.alpha(Color.foreground, 0.55)
+            color: Util.alpha(Commons.Color.foreground, 0.55)
             font.family: Style.font.family
             font.weight: Font.Medium
             font.pixelSize: Math.round(Style.space(15))

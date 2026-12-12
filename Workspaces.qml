@@ -8,6 +8,7 @@ import Quickshell.Hyprland
 import Quickshell.Io
 import Quickshell.Wayland
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 BarWidget {
@@ -1121,7 +1122,7 @@ BarWidget {
   readonly property bool previewFocused: root.previewId >= 0
     && Hyprland.focusedWorkspace !== null
     && Hyprland.focusedWorkspace.id === root.previewId
-  readonly property color previewFg: root.bar ? root.bar.barForeground : Color.foreground
+  readonly property color previewFg: root.bar ? root.bar.barForeground : Commons.Color.foreground
   readonly property string previewFont: root.bar ? root.bar.fontFamily : Style.font.family
 
   // The bar coordinates popouts by calling close() on the owner object it is
@@ -1132,7 +1133,7 @@ BarWidget {
   }
   // Follows the bar's foreground (e.g. a transparent bar over a light wallpaper).
   readonly property color barFg: root.bar && root.bar.barForeground !== undefined
-    ? root.bar.barForeground : Color.foreground
+    ? root.bar.barForeground : Commons.Color.foreground
 
   property int editingId: -1
   property var editingAnchor: null
@@ -3045,10 +3046,10 @@ BarWidget {
 
           ShapePath {
             strokeWidth: 1
-            fillColor: root.previewFocused ? Util.alpha(Color.accent, 0.2)
-              : Util.alpha(Color.foreground, 0.08)
-            strokeColor: root.previewFocused ? Util.alpha(Color.accent, 0.9)
-              : Util.alpha(Color.foreground, 0.25)
+            fillColor: root.previewFocused ? Util.alpha(Commons.Color.accent, 0.2)
+              : Util.alpha(Commons.Color.foreground, 0.08)
+            strokeColor: root.previewFocused ? Util.alpha(Commons.Color.accent, 0.9)
+              : Util.alpha(Commons.Color.foreground, 0.25)
             PathSvg { path: root.panelPath(previewToken.width, previewToken.height) }
           }
 
@@ -3056,7 +3057,7 @@ BarWidget {
             textFormat: Text.PlainText
             anchors.centerIn: parent
             text: root.previewId < 0 ? "" : root.displayLabel(root.previewId)
-            color: root.previewFocused ? Color.accent : root.previewFg
+            color: root.previewFocused ? Commons.Color.accent : root.previewFg
             font.family: root.previewFont
             font.pixelSize: Style.font.body
             font.bold: true
@@ -3142,7 +3143,7 @@ BarWidget {
               width: Style.space(18)
               height: Style.space(18)
               radius: Style.space(4)
-              color: Style.normalFillFor(root.previewFg, Color.accent)
+              color: Style.normalFillFor(root.previewFg, Commons.Color.accent)
 
               Image {
                 id: rowIcon
@@ -3176,7 +3177,7 @@ BarWidget {
                 textFormat: Text.PlainText
                 width: parent.width
                 text: root.previewTitle(modelData) || root.previewAppId(modelData)
-                color: modelData.activated ? Color.accent : root.previewFg
+                color: modelData.activated ? Commons.Color.accent : root.previewFg
                 font.family: root.previewFont
                 font.pixelSize: Style.font.body
                 elide: Text.ElideRight
@@ -3266,7 +3267,7 @@ BarWidget {
     id: markIcon
     property string source: ""
     property bool tint: false
-    property color tintColor: Color.foreground
+    property color tintColor: Commons.Color.foreground
 
     Image {
       id: markImage
@@ -3300,7 +3301,7 @@ BarWidget {
   // holding a mountain-and-sun picture.
   component HudIconGlyph: Shape {
     id: glyph
-    property color color: Color.accent
+    property color color: Commons.Color.accent
     readonly property real cut: Math.round(height * 0.3)
     width: Math.round(height * 1.3)
     preferredRendererType: Shape.CurveRenderer
@@ -3308,7 +3309,7 @@ BarWidget {
     ShapePath {
       strokeWidth: 1.5
       strokeColor: glyph.color
-      fillColor: Util.alpha(Color.accent, 0.35)
+      fillColor: Util.alpha(Commons.Color.accent, 0.35)
       joinStyle: ShapePath.MiterJoin
       PathSvg {
         path: "M" + glyph.cut + ",0.75 L" + (glyph.width - 0.75) + ",0.75 L" + (glyph.width - 0.75) + "," +
@@ -3354,7 +3355,7 @@ BarWidget {
     property string icon: ""        // file:// url
     property bool iconTint: false
     property string label: ""
-    property color labelColor: Color.foreground
+    property color labelColor: Commons.Color.foreground
     property real maxWidth: 0
     property bool nativeText: true
     // Mirrors emojiFont / emojiSize / emojiGap on the widget: an inline
@@ -4081,7 +4082,7 @@ BarWidget {
             width: emojiTabs.tabW
             height: Style.space(26)
             radius: Style.space(4)
-            color: active ? Util.alpha(Color.accent, 0.25)
+            color: active ? Util.alpha(Commons.Color.accent, 0.25)
               : catMouse.containsMouse ? Util.alpha(root.previewFg, 0.1) : "transparent"
             opacity: (modelData.start === -1 && root.recentEmoji.length === 0)
               || (modelData.start === -2 && root.customIcons.length === 0) ? 0.35 : 1
@@ -4162,7 +4163,7 @@ BarWidget {
             height: emojiGrid.cellHeight
             radius: Style.space(4)
             color: (modelData.i ? root.draftIcon === modelData.i : root.draftEmoji === modelData.e)
-              ? Util.alpha(Color.accent, 0.3)
+              ? Util.alpha(Commons.Color.accent, 0.3)
               : cellMouse.containsMouse ? Util.alpha(root.previewFg, 0.12) : "transparent"
 
             MarkIcon {
@@ -4484,7 +4485,7 @@ BarWidget {
 
         Button {
           text: "Delete…"
-          foreground: Color.urgent
+          foreground: Commons.Color.urgent
           onClicked: root.startDelete()
         }
 
@@ -4512,7 +4513,7 @@ BarWidget {
         width: parent.width
         text: (root.closingMode ? "Close " : "Delete ") + deleteColumn.title + "?"
         elide: Text.ElideRight
-        color: root.closingMode ? root.previewFg : Color.urgent
+        color: root.closingMode ? root.previewFg : Commons.Color.urgent
         font.family: root.previewFont
         font.pixelSize: Style.font.body
         font.bold: true
@@ -4623,21 +4624,21 @@ BarWidget {
         Button {
           visible: root.editMode === "delete"
           text: root.deleteWindows.length > 0 ? "Move & delete" : "Delete"
-          foreground: Color.urgent
+          foreground: Commons.Color.urgent
           onClicked: root.moveAndDelete()
         }
 
         Button {
           visible: root.editMode === "delete" && root.deleteWindows.length > 0
           text: "Close apps & delete"
-          foreground: Color.urgent
+          foreground: Commons.Color.urgent
           onClicked: root.editMode = "confirmClose"
         }
 
         Button {
           visible: root.editMode === "confirmClose"
           text: "Yes, close them"
-          foreground: Color.urgent
+          foreground: Commons.Color.urgent
           onClicked: root.closeAndDelete()
         }
 
@@ -4701,7 +4702,7 @@ BarWidget {
   // once; Preview hops to a neighbouring card and back to show the effect.
   component SectionTitle: Text {
     textFormat: Text.PlainText
-    color: Color.foreground
+    color: Commons.Color.foreground
     font.family: Style.font.family
     font.pixelSize: Style.font.body
     font.bold: true
@@ -4716,17 +4717,17 @@ BarWidget {
     width: chipText.implicitWidth + Style.space(18)
     height: chipText.implicitHeight + Style.space(10)
     radius: Style.space(4)
-    color: selected ? Util.alpha(Color.accent, 0.22)
-      : chipMouse.containsMouse ? Util.alpha(Color.foreground, 0.08) : "transparent"
+    color: selected ? Util.alpha(Commons.Color.accent, 0.22)
+      : chipMouse.containsMouse ? Util.alpha(Commons.Color.foreground, 0.08) : "transparent"
     border.width: 1
-    border.color: selected ? Color.accent : Util.alpha(Color.foreground, 0.25)
+    border.color: selected ? Commons.Color.accent : Util.alpha(Commons.Color.foreground, 0.25)
 
     Text {
       textFormat: Text.PlainText
       id: chipText
       anchors.centerIn: parent
       text: chip.label
-      color: chip.selected ? Color.accent : Color.foreground
+      color: chip.selected ? Commons.Color.accent : Commons.Color.foreground
       font.family: Style.font.family
       font.pixelSize: Style.font.body
       renderType: Text.NativeRendering
@@ -4792,9 +4793,9 @@ BarWidget {
         width: parent.width
         height: freshColumn.implicitHeight + Style.space(16)
         radius: Style.space(8)
-        color: Util.alpha(Color.accent, 0.14)
+        color: Util.alpha(Commons.Color.accent, 0.14)
         border.width: 1
-        border.color: Util.alpha(Color.accent, 0.45)
+        border.color: Util.alpha(Commons.Color.accent, 0.45)
 
         Column {
           id: freshColumn
@@ -4878,10 +4879,10 @@ BarWidget {
             width: (settingsColumn.width - Style.space(6)) / 2
             height: tileText.implicitHeight + Style.space(12)
             radius: Style.space(4)
-            color: selected ? Util.alpha(Color.accent, 0.22)
-              : tileMouse.containsMouse ? Util.alpha(Color.foreground, 0.08) : "transparent"
+            color: selected ? Util.alpha(Commons.Color.accent, 0.22)
+              : tileMouse.containsMouse ? Util.alpha(Commons.Color.foreground, 0.08) : "transparent"
             border.width: 1
-            border.color: selected ? Color.accent : Util.alpha(Color.foreground, 0.2)
+            border.color: selected ? Commons.Color.accent : Util.alpha(Commons.Color.foreground, 0.2)
 
             Column {
               id: tileText
@@ -4892,7 +4893,7 @@ BarWidget {
               Text {
                 textFormat: Text.PlainText
                 text: modelData.name
-                color: selected ? Color.accent : Color.foreground
+                color: selected ? Commons.Color.accent : Commons.Color.foreground
                 font.family: Style.font.family
                 font.pixelSize: Style.font.body
                 font.bold: true
@@ -4904,7 +4905,7 @@ BarWidget {
                 width: parent.width
                 text: modelData.detail
                 elide: Text.ElideRight
-                color: Util.alpha(Color.foreground, 0.6)
+                color: Util.alpha(Commons.Color.foreground, 0.6)
                 font.family: Style.font.family
                 font.pixelSize: Style.font.caption
                 renderType: Text.NativeRendering
@@ -4963,7 +4964,7 @@ BarWidget {
           anchors.right: parent.right
           anchors.baseline: durationLabel.baseline
           text: Math.round(durationSlider.liveValue) + " ms"
-          color: Color.accent
+          color: Commons.Color.accent
           font.family: Style.font.family
           font.pixelSize: Style.font.body
           renderType: Text.NativeRendering
@@ -5000,7 +5001,7 @@ BarWidget {
           anchors.right: parent.right
           anchors.baseline: distanceLabel.baseline
           text: root.usesDistance ? Math.round(distanceSlider.liveValue) + "%" : "Glide / Rise only"
-          color: root.usesDistance ? Color.accent : Util.alpha(Color.foreground, 0.6)
+          color: root.usesDistance ? Commons.Color.accent : Util.alpha(Commons.Color.foreground, 0.6)
           font.family: Style.font.family
           font.pixelSize: Style.font.body
           renderType: Text.NativeRendering
@@ -5162,16 +5163,16 @@ BarWidget {
           if (ig.installed === true) return "\u26A0 Changed since it was set up (an update?). Re-apply puts it back."
           return "Not set up: Super+number and swipe use workspace numbers. Install edits ~/.config/hypr (backed up first)."
         }
-        color: root.integration.ok === true && root.integration.active !== false ? Color.foreground
-          : root.integration.installed === true || root.integration.unavailable === true ? Color.urgent
-          : Util.alpha(Color.foreground, 0.75)
+        color: root.integration.ok === true && root.integration.active !== false ? Commons.Color.foreground
+          : root.integration.installed === true || root.integration.unavailable === true ? Commons.Color.urgent
+          : Util.alpha(Commons.Color.foreground, 0.75)
       }
 
       BodyText {
         visible: root.hyprUntested
         width: parent.width
         text: "Tested with Hyprland " + root.testedHyprland.join(" and ") + "; you have " + root.hyprVersion + ". If switching or rooms misbehave, check the log (~/.local/state/hud-workspaces/log)."
-        color: Color.urgent
+        color: Commons.Color.urgent
       }
 
       // Installed: switches window drop alone (`ws-setup drop`, which only
@@ -5206,7 +5207,7 @@ BarWidget {
         Button {
           visible: root.integration.installed === true || root.integration.legacy === true
           text: "Remove"
-          foreground: Color.urgent
+          foreground: Commons.Color.urgent
           enabled: !setupProc.running
           onClicked: root.runSetup(["remove"])
         }
@@ -5216,7 +5217,7 @@ BarWidget {
         visible: root.integrationNotice !== ""
         width: parent.width
         text: root.integrationNotice
-        color: Color.accent
+        color: Commons.Color.accent
       }
 
       SectionTitle {
@@ -5232,7 +5233,7 @@ BarWidget {
           (root.settingsState.backup ? "Last backup with your cards/rooms: " + root.settingsState.backup + ". "
             : "Backed up automatically after every change. ") +
           "Export saves a file you can import on another machine."
-        color: root.settingsState.looksReset === true ? Color.urgent : Util.alpha(Color.foreground, 0.75)
+        color: root.settingsState.looksReset === true ? Commons.Color.urgent : Util.alpha(Commons.Color.foreground, 0.75)
       }
 
       Row {
@@ -5241,7 +5242,7 @@ BarWidget {
         Button {
           visible: !!root.settingsState.backup
           text: root.restoreArmed ? "Confirm restore" : "Restore backup"
-          foreground: root.restoreArmed ? Color.urgent : Color.foreground
+          foreground: root.restoreArmed ? Commons.Color.urgent : Commons.Color.foreground
           onClicked: root.restoreSettings()
         }
 
@@ -5267,7 +5268,7 @@ BarWidget {
         visible: root.backupNotice !== ""
         width: parent.width
         text: root.backupNotice
-        color: Color.accent
+        color: Commons.Color.accent
       }
 
       SectionTitle {
@@ -5278,7 +5279,7 @@ BarWidget {
       BodyText {
         width: parent.width
         text: "Anything that didn't work (an app that couldn't be started, a refused change) is written to the log, with the time."
-        color: Util.alpha(Color.foreground, 0.75)
+        color: Util.alpha(Commons.Color.foreground, 0.75)
       }
 
       Row {
@@ -5314,13 +5315,13 @@ BarWidget {
       BodyText {
         visible: root.roomNotice !== ""
         text: root.roomNotice
-        color: Color.accent
+        color: Commons.Color.accent
       }
 
       BodyText {
         visible: root.rooms.length === 0
         text: "No rooms yet."
-        color: Util.alpha(Color.foreground, 0.6)
+        color: Util.alpha(Commons.Color.foreground, 0.6)
       }
 
       Repeater {
@@ -5336,7 +5337,7 @@ BarWidget {
           color: "transparent"
           border.width: 1
           border.color: /^#[0-9a-fA-F]{6}$/.test(String(modelData.color || ""))
-            ? Util.alpha(modelData.color, 0.7) : Util.alpha(Color.foreground, 0.2)
+            ? Util.alpha(modelData.color, 0.7) : Util.alpha(Commons.Color.foreground, 0.2)
 
           Column {
             id: roomInfo
@@ -5357,7 +5358,7 @@ BarWidget {
                 height: width
                 source: root.iconUrl(roomRow.modelData.icon)
                 tint: roomRow.modelData.iconTint === true
-                tintColor: Color.foreground
+                tintColor: Commons.Color.foreground
               }
 
               Text {
@@ -5366,7 +5367,7 @@ BarWidget {
                 elide: Text.ElideRight
                 text: (!roomIcon.visible && roomRow.modelData.emoji ? roomRow.modelData.emoji + "  " : "") +
                   roomRow.modelData.name
-                color: Color.foreground
+                color: Commons.Color.foreground
                 font.family: Style.font.family
                 font.pixelSize: Style.font.body
                 font.bold: true
@@ -5381,7 +5382,7 @@ BarWidget {
               maximumLineCount: 2
               elide: Text.ElideRight
               text: root.roomSummary(roomRow.modelData)
-              color: Util.alpha(Color.foreground, 0.6)
+              color: Util.alpha(Commons.Color.foreground, 0.6)
               font.family: Style.font.family
               font.pixelSize: Style.font.caption
               renderType: Text.NativeRendering
@@ -5405,7 +5406,7 @@ BarWidget {
               readonly property bool armed: root.armedDelete === "room:" + roomRow.index
               text: armed ? "Delete?" : "\u2715"
               tooltipText: armed ? "Press again to delete this room" : "Delete this room"
-              foreground: Color.urgent
+              foreground: Commons.Color.urgent
               onClicked: {
                 if (armed) root.deleteRoom(roomRow.index)
                 else root.armDelete("room:" + roomRow.index)
@@ -5430,14 +5431,14 @@ BarWidget {
       BodyText {
         visible: root.profileNotice !== ""
         text: root.profileNotice
-        color: Color.accent
+        color: Commons.Color.accent
       }
 
       SectionTitle { text: "Save the bar as a profile" }
 
       BodyText {
         text: "Pick the cards to include:"
-        color: Util.alpha(Color.foreground, 0.7)
+        color: Util.alpha(Commons.Color.foreground, 0.7)
       }
 
       Flow {
@@ -5486,7 +5487,7 @@ BarWidget {
       BodyText {
         visible: root.profiles.length === 0
         text: "No profiles yet."
-        color: Util.alpha(Color.foreground, 0.6)
+        color: Util.alpha(Commons.Color.foreground, 0.6)
       }
 
       Repeater {
@@ -5500,9 +5501,9 @@ BarWidget {
           width: profilesColumn.width
           height: profileBody.implicitHeight + Style.space(14)
           radius: Style.space(4)
-          color: asking ? Util.alpha(Color.accent, 0.08) : "transparent"
+          color: asking ? Util.alpha(Commons.Color.accent, 0.08) : "transparent"
           border.width: 1
-          border.color: asking ? Color.accent : Util.alpha(Color.foreground, 0.2)
+          border.color: asking ? Commons.Color.accent : Util.alpha(Commons.Color.foreground, 0.2)
 
           Column {
             id: profileBody
@@ -5527,7 +5528,7 @@ BarWidget {
                   elide: Text.ElideRight
                   text: profileRow.modelData.name +
                     (root.isActiveProfile(profileRow.modelData) ? "   \u25cf Active" : "")
-                  color: root.isActiveProfile(profileRow.modelData) ? Color.accent : Color.foreground
+                  color: root.isActiveProfile(profileRow.modelData) ? Commons.Color.accent : Commons.Color.foreground
                   font.family: Style.font.family
                   font.pixelSize: Style.font.body
                   font.bold: true
@@ -5541,7 +5542,7 @@ BarWidget {
                   maximumLineCount: 2
                   elide: Text.ElideRight
                   text: root.profileSummary(profileRow.modelData)
-                  color: Util.alpha(Color.foreground, 0.6)
+                  color: Util.alpha(Commons.Color.foreground, 0.6)
                   font.family: Style.font.family
                   font.pixelSize: Style.font.caption
                   renderType: Text.NativeRendering
@@ -5571,7 +5572,7 @@ BarWidget {
                   readonly property bool armed: root.armedDelete === "profile:" + profileRow.index
                   text: armed ? "Delete?" : "\u2715"
                   tooltipText: armed ? "Press again to delete this profile" : "Delete this profile"
-                  foreground: Color.urgent
+                  foreground: Commons.Color.urgent
                   onClicked: {
                     if (armed) root.deleteProfile(profileRow.index)
                     else root.armDelete("profile:" + profileRow.index)
@@ -5593,7 +5594,7 @@ BarWidget {
               Button {
                 text: "Close apps"
                 enabled: !root.profileBusy
-                foreground: Color.urgent
+                foreground: Commons.Color.urgent
                 onClicked: root.openProfile(profileRow.index, "close")
               }
 
@@ -5677,7 +5678,7 @@ BarWidget {
       // set to suit the panel; click opens the site.
       Item {
         id: brandLogo
-        readonly property bool darkPanel: root.contrastOn(Color.popups.background) === "#ffffff"
+        readonly property bool darkPanel: root.contrastOn(Commons.Color.popups.background) === "#ffffff"
         width: parent.width
         height: Style.space(40)
 
@@ -5717,7 +5718,7 @@ BarWidget {
         textFormat: Text.PlainText
         topPadding: Style.space(4)
         text: "HUD Workspaces"
-        color: Color.foreground
+        color: Commons.Color.foreground
         font.family: Style.font.family
         font.pixelSize: Style.font.body * 1.3
         font.bold: true
@@ -5726,7 +5727,7 @@ BarWidget {
 
       BodyText {
         text: "Version " + root.pluginVersion + " \u00b7 by Nasser Al-Ostath \u00b7 200bps.ai"
-        color: Util.alpha(Color.foreground, 0.6)
+        color: Util.alpha(Commons.Color.foreground, 0.6)
       }
 
       BodyText {
@@ -5752,7 +5753,7 @@ BarWidget {
       BodyText {
         text: "MIT licence: free to use, change and share, as long as the credit stays. " +
           "Made for Omarchy 4 (Hyprland)."
-        color: Util.alpha(Color.foreground, 0.6)
+        color: Util.alpha(Commons.Color.foreground, 0.6)
       }
 
       SectionTitle { topPadding: Style.space(6); text: "Questions" }
@@ -5791,14 +5792,14 @@ BarWidget {
             width: parent.width
             wrapMode: Text.WordWrap
             text: modelData.q
-            color: Color.foreground
+            color: Commons.Color.foreground
             font.family: Style.font.family
             font.pixelSize: Style.font.caption
             font.bold: true
             renderType: Text.NativeRendering
           }
 
-          BodyText { text: modelData.a; color: Util.alpha(Color.foreground, 0.7) }
+          BodyText { text: modelData.a; color: Util.alpha(Commons.Color.foreground, 0.7) }
         }
       }
     }
@@ -5810,7 +5811,7 @@ BarWidget {
   // top corner, ringed so it reads on a filled card too.
   component AttentionDot: Rectangle {
     property bool shown: false
-    property color tone: Color.urgent
+    property color tone: Commons.Color.urgent
     x: parent ? parent.width - width - 1 : 0
     y: 1
     width: 7
@@ -5835,7 +5836,7 @@ BarWidget {
     textFormat: Text.PlainText
     width: parent ? parent.width : 0
     wrapMode: Text.WordWrap
-    color: Color.foreground
+    color: Commons.Color.foreground
     font.family: Style.font.family
     font.pixelSize: Style.font.caption
     lineHeight: 1.15
@@ -5901,7 +5902,7 @@ BarWidget {
 
       ShapePath {
         strokeWidth: 0
-        fillColor: Util.alpha(Color.background, 0.5)
+        fillColor: Util.alpha(Commons.Color.background, 0.5)
         PathSvg { path: root.panelPath(ghost.width, ghost.height) }
       }
     }
@@ -5911,8 +5912,8 @@ BarWidget {
 
       ShapePath {
         strokeWidth: 1.5
-        strokeColor: Color.accent
-        fillColor: Color.background
+        strokeColor: Commons.Color.accent
+        fillColor: Commons.Color.background
         PathSvg { path: root.panelPath(ghost.width, ghost.height) }
       }
     }
@@ -5936,7 +5937,7 @@ BarWidget {
       iconTint: root.dragId >= 0 && root.customIconTint(root.dragId)
       label: root.dragId < 0 ? "" : root.cardText(root.dragId)
       maxWidth: ghost.width - 2 * Style.space(3)
-      labelColor: root.dragId >= 0 && root.customColor(root.dragId) !== "" ? root.customColor(root.dragId) : Color.accent
+      labelColor: root.dragId >= 0 && root.customColor(root.dragId) !== "" ? root.customColor(root.dragId) : Commons.Color.accent
     }
   }
 
@@ -6004,7 +6005,7 @@ BarWidget {
         readonly property bool hasMark: emoji !== "" || iconSrc !== ""
         readonly property bool named: !root.vertical && root.customName(modelData) !== ""
         readonly property string tintHex: root.customColor(modelData)
-        readonly property color tint: tintHex !== "" ? tintHex : Color.accent
+        readonly property color tint: tintHex !== "" ? tintHex : Commons.Color.accent
         text: root.cardLabel(modelData)
         labelVisible: false
         tooltipText: root.previewId >= 0 ? ""
@@ -6129,8 +6130,8 @@ BarWidget {
 
           ShapePath {
             strokeWidth: 1
-            strokeColor: Color.accent
-            fillColor: Util.alpha(Color.accent, 0.18)
+            strokeColor: Commons.Color.accent
+            fillColor: Util.alpha(Commons.Color.accent, 0.18)
             PathSvg { path: root.panelPath(button.width, button.height) }
           }
         }
@@ -6142,7 +6143,7 @@ BarWidget {
         // when unfocused.
         readonly property bool solid: focused && root.solidActive && !dropped
         readonly property color onTint: root.contrastOn(tint)
-        readonly property color plateFill: dropped ? Util.alpha(Color.urgent, 0.32)
+        readonly property color plateFill: dropped ? Util.alpha(Commons.Color.urgent, 0.32)
           : solid ? Util.alpha(tint, 0.92)
           : focused ? Util.alpha(tint, 0.22)
           : tintHex !== "" ? Util.alpha(tint, occupied ? 0.18 : 0.08)
@@ -6387,7 +6388,7 @@ BarWidget {
         return false
       }
       readonly property string tintHex: focused ? root.customColor(root.stackActiveId) : ""
-      readonly property color tint: tintHex !== "" ? tintHex : Color.accent
+      readonly property color tint: tintHex !== "" ? tintHex : Commons.Color.accent
       readonly property bool solid: focused && root.solidActive
       readonly property color onTint: root.contrastOn(tint)
       readonly property color ink: solid ? onTint
@@ -6412,8 +6413,8 @@ BarWidget {
 
         ShapePath {
           strokeWidth: 1
-          strokeColor: Color.accent
-          fillColor: Util.alpha(Color.accent, 0.18)
+          strokeColor: Commons.Color.accent
+          fillColor: Util.alpha(Commons.Color.accent, 0.18)
           PathSvg { path: root.panelPath(stackBtn.width, stackBtn.height) }
         }
       }
@@ -6602,7 +6603,7 @@ BarWidget {
           readonly property bool occupied: workspace !== null && workspace.toplevels.values.length > 0
           readonly property bool focused: Hyprland.focusedWorkspace !== null && Hyprland.focusedWorkspace.id === modelData
           readonly property string tintHex: root.customColor(modelData)
-          readonly property color tint: tintHex !== "" ? tintHex : Color.accent
+          readonly property color tint: tintHex !== "" ? tintHex : Commons.Color.accent
           readonly property bool solid: focused && root.solidActive
           readonly property bool attention: root.urgentIds.indexOf(modelData) !== -1
           readonly property color onTint: root.contrastOn(tint)
@@ -6665,16 +6666,16 @@ BarWidget {
 
               ShapePath {
                 strokeWidth: stackRow.solid || stackRow.held ? 2 : 1
-                strokeColor: stackRow.held && !stackRow.solid ? Color.accent
-                  : stackRow.attention ? Color.urgent
+                strokeColor: stackRow.held && !stackRow.solid ? Commons.Color.accent
+                  : stackRow.attention ? Commons.Color.urgent
                   : stackRow.solid ? Qt.lighter(stackRow.tint, 1.3)
                   : stackRow.focused ? Util.alpha(stackRow.tint, 0.95)
                   : stackRow.tintHex !== "" ? Util.alpha(stackRow.tint, stackRow.hovered ? 1 : (stackRow.occupied ? 0.7 : 0.4))
-                  : Util.alpha(Color.foreground, stackRow.hovered ? 0.85 : (stackRow.occupied ? 0.5 : 0.28))
+                  : Util.alpha(Commons.Color.foreground, stackRow.hovered ? 0.85 : (stackRow.occupied ? 0.5 : 0.28))
                 fillColor: stackRow.solid ? Util.alpha(stackRow.tint, 0.92)
                   : stackRow.focused ? Util.alpha(stackRow.tint, 0.22)
                   : stackRow.tintHex !== "" ? Util.alpha(stackRow.tint, stackRow.hovered ? 0.26 : (stackRow.occupied ? 0.18 : 0.08))
-                  : Util.alpha(Color.foreground, stackRow.hovered ? 0.18 : (stackRow.occupied ? 0.12 : 0.06))
+                  : Util.alpha(Commons.Color.foreground, stackRow.hovered ? 0.18 : (stackRow.occupied ? 0.12 : 0.06))
                 PathSvg { path: root.panelPath(plate.width, plate.height) }
               }
             }
@@ -6691,7 +6692,7 @@ BarWidget {
               labelColor: stackRow.solid ? stackRow.onTint
                 : stackRow.focused ? stackRow.tint
                 : stackRow.tintHex !== "" ? Util.alpha(stackRow.tint, stackRow.occupied ? 1 : 0.6)
-                : Util.alpha(Color.foreground, stackRow.occupied ? 1 : 0.6)
+                : Util.alpha(Commons.Color.foreground, stackRow.occupied ? 1 : 0.6)
               opacity: hasMark && !stackRow.occupied && !stackRow.focused ? 0.6 : 1
             }
 
@@ -6705,7 +6706,7 @@ BarWidget {
               width: Math.max(6, Math.floor(parent.width * (stackRow.focused ? 0.4 : 0.3)))
               height: stackRow.focused ? 2 : 1.5
               color: stackRow.focused ? (stackRow.solid ? stackRow.onTint : stackRow.tint)
-                : Util.alpha(Color.foreground, 0.7)
+                : Util.alpha(Commons.Color.foreground, 0.7)
             }
 
             // Click goes there; press and move past a few pixels picks the
@@ -6758,15 +6759,15 @@ BarWidget {
             width: root.chipH
             height: root.chipH
             radius: Style.space(4)
-            color: frontMouse.containsMouse ? Util.alpha(Color.accent, 0.22) : "transparent"
+            color: frontMouse.containsMouse ? Util.alpha(Commons.Color.accent, 0.22) : "transparent"
             border.width: 1
-            border.color: frontMouse.containsMouse ? Color.accent : Util.alpha(Color.foreground, 0.25)
+            border.color: frontMouse.containsMouse ? Commons.Color.accent : Util.alpha(Commons.Color.foreground, 0.25)
 
             Text {
               textFormat: Text.PlainText
               anchors.centerIn: parent
               text: root.bar && root.bar.position === "bottom" ? "↓" : "↑"
-              color: frontMouse.containsMouse ? Color.accent : Color.foreground
+              color: frontMouse.containsMouse ? Commons.Color.accent : Commons.Color.foreground
               font.family: Style.font.family
               font.pixelSize: Style.font.body
               font.bold: true
@@ -6790,7 +6791,7 @@ BarWidget {
         wrapMode: Text.WordWrap
         text: "Click: go there · Drag: reorder · Right-click: edit · "
           + (root.bar && root.bar.position === "bottom" ? "↓" : "↑") + (root.stackAll ? ": first in the list" : ": first on the bar")
-        color: Util.alpha(Color.foreground, 0.6)
+        color: Util.alpha(Commons.Color.foreground, 0.6)
         font.family: Style.font.family
         font.pixelSize: Style.font.bodySmall !== undefined ? Style.font.bodySmall : Style.font.body
         renderType: Text.NativeRendering
@@ -6802,7 +6803,7 @@ BarWidget {
     id: iconLibrary
     visible: root.libraryOpen
     title: "HUD Workspaces \u2013 Icon library"
-    color: Color.background
+    color: Commons.Color.background
     implicitWidth: 560
     implicitHeight: 600
     minimumSize: Qt.size(380, 360)
@@ -6832,14 +6833,14 @@ BarWidget {
           HudIconGlyph {
             anchors.verticalCenter: parent.verticalCenter
             height: Style.font.title
-            color: Color.foreground
+            color: Commons.Color.foreground
           }
 
           Text {
             textFormat: Text.PlainText
             anchors.verticalCenter: parent.verticalCenter
             text: "Icon library"
-            color: Color.foreground
+            color: Commons.Color.foreground
             font.family: Style.font.family
             font.pixelSize: Style.font.title
             font.bold: true
@@ -6855,7 +6856,7 @@ BarWidget {
                 ". Click an icon to use it. "
               : "") +
             "Drag image files here from your file manager (SVG, PNG, JPG, WebP)."
-          color: Util.alpha(Color.foreground, 0.7)
+          color: Util.alpha(Commons.Color.foreground, 0.7)
           font.family: Style.font.family
           font.pixelSize: Style.font.body
         }
@@ -6866,7 +6867,7 @@ BarWidget {
           width: parent.width
           wrapMode: Text.WordWrap
           text: root.libraryNotice
-          color: Color.accent
+          color: Commons.Color.accent
           font.family: Style.font.family
           font.pixelSize: Style.font.body
         }
@@ -6880,9 +6881,9 @@ BarWidget {
           margins: 18
         }
         radius: Style.space(4)
-        color: root.libraryDragOver ? Util.alpha(Color.accent, 0.12) : Util.alpha(Color.foreground, 0.03)
+        color: root.libraryDragOver ? Util.alpha(Commons.Color.accent, 0.12) : Util.alpha(Commons.Color.foreground, 0.03)
         border.width: root.libraryDragOver ? 2 : 1
-        border.color: root.libraryDragOver ? Color.accent : Util.alpha(Color.foreground, 0.18)
+        border.color: root.libraryDragOver ? Commons.Color.accent : Util.alpha(Commons.Color.foreground, 0.18)
 
         GridView {
           id: libGrid
@@ -6903,11 +6904,11 @@ BarWidget {
             width: libGrid.cellWidth - 4
             height: libGrid.cellHeight - 4
             radius: Style.space(4)
-            color: libMouse.containsMouse ? Util.alpha(Color.foreground, 0.1)
-              : current ? Util.alpha(Color.accent, 0.22)
-              : isNew ? Util.alpha(Color.accent, 0.12) : "transparent"
+            color: libMouse.containsMouse ? Util.alpha(Commons.Color.foreground, 0.1)
+              : current ? Util.alpha(Commons.Color.accent, 0.22)
+              : isNew ? Util.alpha(Commons.Color.accent, 0.12) : "transparent"
             border.width: isNew || current ? 1 : 0
-            border.color: Color.accent
+            border.color: Commons.Color.accent
 
             MarkIcon {
               anchors.horizontalCenter: parent.horizontalCenter
@@ -6923,7 +6924,7 @@ BarWidget {
               horizontalAlignment: Text.AlignHCenter
               elide: Text.ElideMiddle
               text: libCell.modelData
-              color: Util.alpha(Color.foreground, 0.75)
+              color: Util.alpha(Commons.Color.foreground, 0.75)
               font.family: Style.font.family
               font.pixelSize: Style.font.caption
             }
@@ -6946,7 +6947,7 @@ BarWidget {
           HudIconGlyph {
             anchors.horizontalCenter: parent.horizontalCenter
             height: 40
-            color: root.libraryDragOver ? Color.accent : Util.alpha(Color.foreground, 0.5)
+            color: root.libraryDragOver ? Commons.Color.accent : Util.alpha(Commons.Color.foreground, 0.5)
             visible: root.customIcons.length === 0
           }
 
@@ -6954,7 +6955,7 @@ BarWidget {
             textFormat: Text.PlainText
             anchors.horizontalCenter: parent.horizontalCenter
             text: root.libraryDragOver ? "Drop to add" : "Drag image files here"
-            color: root.libraryDragOver ? Color.accent : Util.alpha(Color.foreground, 0.6)
+            color: root.libraryDragOver ? Commons.Color.accent : Util.alpha(Commons.Color.foreground, 0.6)
             font.family: Style.font.family
             font.pixelSize: Style.font.subtitle
             font.bold: true

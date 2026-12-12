@@ -592,6 +592,11 @@ PY
 )
   eq "$f: every Text is plain text" "$missing" ""
 done
+# Qt 6.12 has its own Color type: the theme's colours are Commons.Color.
+for f in Workspaces.qml DropIndicator.qml; do
+  eq "$f: theme colours are Commons.Color" "$(grep -nP '(?<![.\w$])Color\.' "$src/$f" | head -3)" ""
+  grep -q '^import qs.Commons as Commons$' "$src/$f" && ok "$f: imports qs.Commons as Commons" || bad "$f: imports qs.Commons as Commons"
+done
 # Omarchy plugin motion rules: every duration through Style.duration (so
 # `omarchy toggle animations` turns it off), ease-out only, no bounce or
 # overshoot. A PauseAnimation is a hold, not motion.

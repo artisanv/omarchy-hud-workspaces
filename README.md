@@ -19,7 +19,7 @@ A workspace bar widget for the [Omarchy](https://omarchy.org/) shell: HUD-style 
 cards you can reorder, name, colour and decorate with emoji or your own icons, with transitions that follow
 the order you see on the bar.
 
-Version 1.21.0 · requires Omarchy 4 (Hyprland Lua config) · `jq`, `hyprctl` and `python3` on `PATH`.
+Version 1.21.1 · requires Omarchy 4 (Hyprland Lua config) · `jq`, `hyprctl` and `python3` on `PATH` (`ws-setup` also uses `flock`, part of util-linux).
 
 **Tested with:** Omarchy 4.6 · Hyprland 0.56 and 0.57 · Quickshell 0.3 · Qt 6.11. Other
 Hyprland versions may work; the widget warns in Settings when yours differs from the
@@ -759,6 +759,10 @@ the MIT licence; keep it with this plugin, or remove it from your own fork.
 
 ## Changelog
 
+- **1.21.1**: Theme colours are read as `Commons.Color` (with `import qs.Commons as
+  Commons`): Qt 6.12 has a `Color` type of its own that takes the bare name, which the
+  marketplace's compatibility check flags. No change in behaviour or looks; a test keeps
+  bare `Color.` out.
 - **1.21.0**: **Setup, second review:** the confirmation also proves the
   generated file ran to its end in that reload (Lua's `package.loaded`, cleared before
   the reload), so a same-options reinstall or an error hidden by the loader's `pcall`
