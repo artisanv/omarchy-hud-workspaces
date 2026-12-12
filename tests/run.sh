@@ -383,6 +383,13 @@ eq "restore: brings the names back"  "$(jq -r '.bar.layout.left[0].labels | from
 grep -q 'root.settingsReplaced("Import")' "$src/Workspaces.qml" && grep -q 'root.settingsReplaced("Restore")' "$src/Workspaces.qml" &&
   ok "widget: import and restore report their result" || bad "widget: import and restore report their result"
 grep -q 'if (!root.restoreArmed) {' "$src/Workspaces.qml" && ok "widget: restore asks first" || bad "widget: restore asks first"
+grep -q 'IpcHandler' "$src/Workspaces.qml" && bad "widget: no test hook left in" || ok "widget: no test hook left in"
+grep -q 'var here = root.dropPointHere(dropX, dropY)' "$src/Workspaces.qml" && ok "widget: drop tested in its screen's coordinates" || bad "widget: drop tested in its screen's coordinates"
+grep -q 'id: writeWatch' "$src/Workspaces.qml" && grep -q 'if (root.writeSettings(sets) !== "later") root.runCmds(true)' "$src/Workspaces.qml" &&
+  ok "widget: the save queue waits for its writer and can't hang" || bad "widget: the save queue waits for its writer and can't hang"
+grep -q 'root.persistAll(order, hidden, labels, \[id\])' "$src/Workspaces.qml" && grep -q 'root.persistAll(order, hidden, labels, ids)' "$src/Workspaces.qml" &&
+  ok "widget: room and profile cards stay on the bar" || bad "widget: room and profile cards stay on the bar"
+grep -q 'root.freshStartCleared = cleared' "$src/Workspaces.qml" && ok "widget: fresh start says what it cleared" || bad "widget: fresh start says what it cleared"
 grep -q 'omarchy-file-select --title "Import' "$src/Workspaces.qml" && bad "widget: chooser outside the write queue" || ok "widget: chooser outside the write queue"
 grep -q 'root.launchDone(code, report(), kind)' "$src/Workspaces.qml" && ok "widget: launches report what didn't open" || bad "widget: launches report what didn't open"
 grep -q 'root.draftLoadedFor !== root.editingId) renamePopup.loadDraft()' "$src/Workspaces.qml" && ok "widget: editor reloads for the card it edits" || bad "widget: editor reloads for the card it edits"

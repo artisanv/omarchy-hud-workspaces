@@ -157,6 +157,17 @@ BarWidget {
     return root.displayIds
   }
 
+  // Workspaces where an app is asking for attention (never the one in view).
+  readonly property var urgentIds: {
+    var out = []
+    var values = Hyprland.workspaces.values
+    var here = Hyprland.focusedWorkspace !== null ? Hyprland.focusedWorkspace.id : -1
+    for (var i = 0; i < values.length; i++) {
+      if (values[i].urgent === true && values[i].id !== here) out.push(values[i].id)
+    }
+    return out
+  }
+
   // ws-step (next to this file) sets the workspace animation's direction from
   // bar positions before switching; Hyprland would otherwise slide by
   // workspace number, backwards once the bar is reordered.
@@ -222,8 +233,15 @@ BarWidget {
   onTransitionDurationChanged: root.applyTransition()
   onTransitionDistanceChanged: root.applyTransition()
 
+  // Several settings change together (at start, on a restore): one apply.
   function applyTransition() {
-    Quickshell.execDetached([root.stepScript, "apply"])
+    applySoon.restart()
+  }
+
+  Timer {
+    id: applySoon
+    interval: 120
+    onTriggered: Quickshell.execDetached([root.stepScript, "apply"])
   }
 
   // ---- Writing shell.json ----
@@ -273,8 +291,13 @@ BarWidget {
     if (done) done(code, out, err)
   }
 
+  // The shell commands of the step being written, run after its settings.
+  property var pendingCmds: []
+  property bool writerBusy: false
+  property bool settingsBusy: false
+
   function pumpWrites() {
-    if (shellWriter.running || writeSettle.running) return
+    if (root.writerBusy || root.settingsBusy || shellWriter.running || writeSettle.running) return
     if (root.writeQueue.length === 0) {
       if (root.backupPending) root.writeBackup()
       return
@@ -284,12 +307,18 @@ BarWidget {
     root.writeQueue = root.writeQueue.slice(1)
     root.backupPending = true
     var sets = steps.filter(function(x) { return typeof x === "object" })
-    var cmds = steps.filter(function(x) { return typeof x === "string" })
-    if (sets.length > 0 && !root.writeSettings(sets)) {
-      root.finishWrite(1, "", "The settings couldn't be written.")
-      Qt.callLater(root.pumpWrites)
+    root.pendingCmds = steps.filter(function(x) { return typeof x === "string" })
+    if (sets.length === 0) {
+      root.runCmds(false)
       return
     }
+    // "later": ws-settings is writing them and carries on from its own exit.
+    if (root.writeSettings(sets) !== "later") root.runCmds(true)
+  }
+
+  function runCmds(settle) {
+    var cmds = root.pendingCmds
+    root.pendingCmds = []
     if (cmds.length === 0) {
       root.finishWrite(0, "", "")
       Qt.callLater(root.pumpWrites)
@@ -297,14 +326,51 @@ BarWidget {
     }
     shellWriter.command = ["bash", "-c", cmds.join(" && ")]
     // Give the shell a moment to save shell.json; ws-step reads the file.
-    if (sets.length > 0) writeSettle.restart()
-    else shellWriter.running = true
+    if (settle) writeSettle.restart()
+    else root.startWriter()
+  }
+
+  function startWriter() {
+    root.writerBusy = true
+    writeWatch.restart()
+    shellWriter.running = true
+  }
+
+  function failWrite(why) {
+    root.pendingCmds = []
+    root.logLine("write: " + why)
+    root.finishWrite(1, "", why)
+    Qt.callLater(root.pumpWrites)
   }
 
   Timer {
     id: writeSettle
     interval: 250
-    onTriggered: shellWriter.running = true
+    onTriggered: root.startWriter()
+  }
+
+  // A helper that never ends must not hold every later save (and a
+  // "Saving…" notice) behind it.
+  Timer {
+    id: writeWatch
+    interval: 45000
+    onTriggered: {
+      if (!root.writerBusy) return
+      root.writerBusy = false
+      shellWriter.running = false
+      root.failWrite("The helper didn't finish in time; see the log.")
+    }
+  }
+
+  Timer {
+    id: settingsWatch
+    interval: 10000
+    onTriggered: {
+      if (!root.settingsBusy) return
+      root.settingsBusy = false
+      settingsStdin.running = false
+      root.failWrite("The settings couldn't be written (ws-settings didn't answer).")
+    }
   }
 
   // Apply settings to the widget's entry: locally first (so the next write
@@ -322,13 +388,20 @@ BarWidget {
     var api = root.bar && root.bar.shell
     if (api && typeof api.updateEntryInline === "function") {
       api.updateEntryInline(root.moduleName, entry)
-      return true
+      return "now"
     }
-    root.logLine("shell has no updateEntryInline; writing settings with ws-settings")
+    if (!root.fallbackLogged) {
+      root.fallbackLogged = true
+      root.logLine("shell has no updateEntryInline; writing settings with ws-settings")
+    }
     settingsStdin.payload = JSON.stringify(changes)
+    root.settingsBusy = true
+    settingsWatch.restart()
     settingsStdin.running = true
-    return true
+    return "later"
   }
+
+  property bool fallbackLogged: false
 
   Process {
     id: settingsStdin
@@ -340,7 +413,14 @@ BarWidget {
       payload = ""
     }
     onExited: function(code) {
-      if (code !== 0) root.logLine("ws-settings apply exited " + code)
+      settingsWatch.stop()
+      if (!root.settingsBusy) return
+      root.settingsBusy = false
+      if (code !== 0) {
+        root.failWrite("The settings couldn't be written (ws-settings apply exited " + code + ").")
+        return
+      }
+      root.runCmds(false)
     }
   }
 
@@ -353,6 +433,10 @@ BarWidget {
       onStreamFinished: if (String(text).trim() !== "") root.logLine("shell.json write: " + String(text).trim())
     }
     onExited: function(code) {
+      writeWatch.stop()
+      // Already given up on by writeWatch: its result belongs to no step.
+      if (!root.writerBusy) return
+      root.writerBusy = false
       if (code !== 0) root.logLine("shell.json write exited " + code)
       root.finishWrite(code, String(shellWriterOut.text), String(shellWriterErr.text))
       Qt.callLater(root.pumpWrites)
@@ -1008,6 +1092,19 @@ BarWidget {
   // against its own scene rect and the one under the cursor takes it.
   signal dropAt(string address, real dropX, real dropY)
 
+  // A drop arrives in the layout's coordinates; the cards are tested in
+  // their bar window's, so this screen's origin comes off first. null: the
+  // drop was on another screen's bar.
+  function dropPointHere(x, y) {
+    var win = root.QsWindow ? root.QsWindow.window : null
+    var s = win && win.screen ? win.screen : null
+    if (!s || !isFinite(Number(s.x)) || !isFinite(Number(s.y))) return { x: x, y: y }
+    var lx = x - Number(s.x)
+    var ly = y - Number(s.y)
+    if (lx < 0 || ly < 0 || (s.width > 0 && lx >= s.width) || (s.height > 0 && ly >= s.height)) return null
+    return { x: lx, y: ly }
+  }
+
   property int dropFlash: 0
 
   // Hover "room" preview: which workspace is previewed, the card delegate it
@@ -1400,6 +1497,19 @@ BarWidget {
     return lum > 0.55 ? "#0d0f10" : "#ffffff"
   }
 
+  // How many named cards this boot's fresh start cleared: the panel says so
+  // and offers them back (they are in the backup).
+  property int freshStartCleared: 0
+
+  function bringCardsBack() {
+    root.freshStartCleared = 0
+    root.panelTab = "setup"
+    root.restoreArmed = false
+    restoreDisarm.stop()
+    root.backupNotice = "Bringing your cards back\u2026"
+    root.persist(root.applyAfter(Util.shellQuote(root.settingsScript) + " restore"), root.settingsReplaced("Restore"))
+  }
+
   readonly property bool resetOnBoot: root.setting("resetOnBoot", true) !== false
     && root.setting("resetOnBoot", true) !== "false"
 
@@ -1419,6 +1529,13 @@ BarWidget {
 
     var cmds = []
     if (last !== "" && root.resetOnBoot) {
+      var cleared = 0
+      for (var key in root.labels) {
+        var was = root.labels[key]
+        if (was && (was.name || was.emoji || was.icon || was.color)) cleared++
+      }
+      root.freshStartCleared = cleared
+      if (cleared > 0) root.logLine("fresh start: " + cleared + " named card(s) cleared (kept in the backup)")
       root.localOrder = []
       root.localLabels = ({})
       root.localHidden = []
@@ -1441,19 +1558,37 @@ BarWidget {
   }
 
   // Several keys in one queued write.
-  function persistAll(order, hidden, labels) {
+  // `keep`: cards that must stay on the bar even with nothing on them yet
+  // (a room or profile card on 6-10 would otherwise vanish the moment it is
+  // left, before its apps have opened).
+  function persistAll(order, hidden, labels, keep) {
     if (!root.bar) return
     var cmds = []
     if (order !== null) cmds.push(root.barSet("order", JSON.stringify(order)))
     if (hidden !== null) cmds.push(root.barSet("hidden", JSON.stringify(hidden)))
     if (labels !== null) cmds.push(root.barSet("labels", JSON.stringify(labels)))
+    var kept = root.keptList.slice()
+    var keptChanged = false
+    if (Array.isArray(keep)) {
+      for (var i = 0; i < keep.length; i++) {
+        var kid = Number(keep[i])
+        if (kid > 5 && kid <= 10 && kept.indexOf(kid) === -1) {
+          kept.push(kid)
+          keptChanged = true
+        }
+      }
+    }
     // A deleted (hidden) card is no longer a closed one.
     if (hidden !== null) {
-      var kept = root.keptList.filter(function(n) { return hidden.indexOf(n) === -1 })
-      if (kept.length !== root.keptList.length) {
-        root.localKept = kept
-        cmds.push(root.barSet("kept", JSON.stringify(kept)))
+      var still = kept.filter(function(n) { return hidden.indexOf(n) === -1 })
+      if (still.length !== kept.length) {
+        kept = still
+        keptChanged = true
       }
+    }
+    if (keptChanged) {
+      root.localKept = kept
+      cmds.push(root.barSet("kept", JSON.stringify(kept)))
     }
     root.persist(cmds)
   }
@@ -1592,7 +1727,7 @@ BarWidget {
     root.localLabels = labels
     root.localHidden = hidden
     root.localOrder = order
-    root.persistAll(order, hidden, labels)
+    root.persistAll(order, hidden, labels, [id])
     root.roomNotice = ""
     root.settingsOpen = false
     root.launchRooms([{ ws: id, apps: room.apps || [] }], "room")
@@ -2239,7 +2374,7 @@ BarWidget {
     root.localLabels = labels
     root.localHidden = hidden
     root.localOrder = order
-    root.persistAll(order, hidden, labels)
+    root.persistAll(order, hidden, labels, ids)
     root.settingsOpen = false
     root.setActiveProfile(p.name, ids)
     // Reused cards that have windows: read what is open there (and in which
@@ -3397,16 +3532,27 @@ BarWidget {
         fit = Math.max(0, room - root.fitReserve)
       }
     }
-    if (Math.abs(fit - root.fitRoom) > 0.5 || (fit === Infinity) !== (root.fitRoom === Infinity))
+    if (Math.abs(fit - root.fitRoom) > 0.5 || (fit === Infinity) !== (root.fitRoom === Infinity)) {
       root.fitRoom = fit
+      root.roomMovedAt = now
+    }
   }
 
+  // A few times a second while the bar's layout is moving (a reveal, a
+  // widget changing width), then it eases off.
+  property double roomMovedAt: 0
+
   Timer {
+    id: roomTick
     interval: 400
     repeat: true
     running: !root.vertical && root.bar !== null
     triggeredOnStart: true
-    onTriggered: root.measureRoom()
+    onTriggered: {
+      root.measureRoom()
+      var next = Date.now() - Math.max(root.roomMovedAt, root.revealFlipAt) < 5000 ? 400 : 1200
+      if (roomTick.interval !== next) roomTick.interval = next
+    }
   }
   onDisplayIdsChanged: Qt.callLater(root.measureRoom)
   onLabelsChanged: Qt.callLater(root.measureRoom)
@@ -4496,6 +4642,15 @@ BarWidget {
         }
 
         Button {
+          visible: root.editMode === "closing"
+          text: "Keep the card"
+          onClicked: {
+            root.dropPendingDelete(root.editingId)
+            root.cancelRename()
+          }
+        }
+
+        Button {
           visible: root.editMode === "closeFailed"
           text: "Move them instead"
           onClicked: root.startDelete()
@@ -4631,13 +4786,63 @@ BarWidget {
         }
       }
 
+      Rectangle {
+        id: freshStrip
+        visible: root.freshStartCleared > 0
+        width: parent.width
+        height: freshColumn.implicitHeight + Style.space(16)
+        radius: Style.space(8)
+        color: Util.alpha(Color.accent, 0.14)
+        border.width: 1
+        border.color: Util.alpha(Color.accent, 0.45)
+
+        Column {
+          id: freshColumn
+          anchors.left: parent.left
+          anchors.right: parent.right
+          anchors.verticalCenter: parent.verticalCenter
+          anchors.margins: Style.space(8)
+          spacing: Style.space(6)
+
+          BodyText {
+            text: "Fresh start: " + root.freshStartCleared
+              + (root.freshStartCleared === 1 ? " named card was" : " named cards were")
+              + " cleared when the computer started. They are kept in the backup."
+          }
+
+          Flow {
+            width: parent.width
+            spacing: Style.space(6)
+
+            Button {
+              text: "Bring them back"
+              onClicked: root.bringCardsBack()
+            }
+
+            Button {
+              text: "Keep it fresh"
+              onClicked: root.freshStartCleared = 0
+            }
+
+            Button {
+              text: "Stop clearing at startup"
+              onClicked: {
+                root.saveSetting("resetOnBoot", false, true)
+                root.bringCardsBack()
+              }
+            }
+          }
+        }
+      }
+
       // Tall tabs scroll inside the panel instead of running off screen.
       Flickable {
         id: panelBody
         width: parent.width
         height: Math.min(contentHeight, Math.max(Style.space(160),
           settingsPanel.availableCardHeight - settingsPanel.verticalContentInset
-          - panelTabs.implicitHeight - panelColumn.spacing))
+          - panelTabs.implicitHeight - panelColumn.spacing
+          - (freshStrip.visible ? freshStrip.height + panelColumn.spacing : 0)))
         contentWidth: width
         contentHeight: root.panelTab === "rooms" ? roomsColumn.implicitHeight
           : root.panelTab === "profiles" ? profilesColumn.implicitHeight
@@ -5601,6 +5806,31 @@ BarWidget {
     }
   }
 
+  // "An app here wants attention": a small round light on the card's sharp
+  // top corner, ringed so it reads on a filled card too.
+  component AttentionDot: Rectangle {
+    property bool shown: false
+    property color tone: Color.urgent
+    x: parent ? parent.width - width - 1 : 0
+    y: 1
+    width: 7
+    height: 7
+    radius: 3.5
+    color: tone
+    border.width: 1
+    border.color: Qt.rgba(0, 0, 0, 0.6)
+    opacity: shown ? 1 : 0
+    scale: shown ? 1 : 0.95
+    visible: opacity > 0
+
+    Behavior on opacity {
+      NumberAnimation { duration: Style.duration(180); easing.type: Easing.OutCubic }
+    }
+    Behavior on scale {
+      NumberAnimation { duration: Style.duration(180); easing.type: Easing.OutCubic }
+    }
+  }
+
   component BodyText: Text {
     textFormat: Text.PlainText
     width: parent ? parent.width : 0
@@ -5726,6 +5956,7 @@ BarWidget {
         readonly property bool occupied: workspace !== null && workspace.toplevels.values.length > 0
         readonly property bool focused: Hyprland.focusedWorkspace !== null && Hyprland.focusedWorkspace.id === modelData
         readonly property bool dropped: root.dropFlash === modelData
+        readonly property bool attention: root.urgentIds.indexOf(modelData) !== -1
         readonly property bool isTarget: root.dragId >= 0 && root.dropTargetId === modelData
 
         // Resting slot from the model order, plus two animated translates:
@@ -5875,7 +6106,8 @@ BarWidget {
 
           function onDropAt(address, dropX, dropY) {
             if (!root.bar) return
-            if (!button.containsPoint(dropX, dropY)) return
+            var here = root.dropPointHere(dropX, dropY)
+            if (here === null || !button.containsPoint(here.x, here.y)) return
 
             root.applyWorkspaceDrop(button.modelData, address)
           }
@@ -5916,6 +6148,7 @@ BarWidget {
           : tintHex !== "" ? Util.alpha(tint, occupied ? 0.18 : 0.08)
           : Util.alpha(root.barFg, occupied ? 0.12 : 0.06)
         readonly property color plateStroke: solid ? Qt.lighter(tint, 1.3)
+          : attention ? button.activeColor
           : focused ? Util.alpha(tint, 0.95)
           : tintHex !== "" ? Util.alpha(tint, occupied ? 0.7 : 0.4)
           : Util.alpha(root.barFg, occupied ? 0.5 : 0.28)
@@ -6025,11 +6258,23 @@ BarWidget {
           anchors {
             horizontalCenter: parent.horizontalCenter
             bottom: parent.bottom
-            bottomMargin: 3
+            bottomMargin: button.attention ? 2 : 3
           }
-          width: Math.max(5, Math.floor(parent.width * 0.3))
-          height: 1.5
-          color: Util.alpha(root.barFg, 0.7)
+          // An app here wants attention: the presence tick widens and takes
+          // the bar's alert colour, like the frame.
+          width: Math.max(5, Math.floor(parent.width * (button.attention ? 0.5 : 0.3)))
+          height: button.attention ? 2 : 1.5
+          radius: 1
+          color: button.attention ? button.activeColor : Util.alpha(root.barFg, 0.7)
+
+          Behavior on width {
+            NumberAnimation { duration: Style.duration(180); easing.type: Easing.OutCubic }
+          }
+        }
+
+        AttentionDot {
+          shown: button.attention
+          tone: button.activeColor
         }
 
         Rectangle {
@@ -6135,6 +6380,12 @@ BarWidget {
 
       readonly property bool focused: root.stackActiveId >= 0
       readonly property bool isTarget: root.dragId >= 0 && root.dropTargetId === root.stackTarget
+      readonly property bool attention: {
+        for (var i = 0; i < root.stackIds.length; i++) {
+          if (root.urgentIds.indexOf(root.stackIds[i]) !== -1) return true
+        }
+        return false
+      }
       readonly property string tintHex: focused ? root.customColor(root.stackActiveId) : ""
       readonly property color tint: tintHex !== "" ? tintHex : Color.accent
       readonly property bool solid: focused && root.solidActive
@@ -6174,6 +6425,7 @@ BarWidget {
         ShapePath {
           strokeWidth: stackBtn.solid ? 2 : 1
           strokeColor: stackBtn.solid ? Qt.lighter(stackBtn.tint, 1.3)
+            : stackBtn.attention ? stackBtn.activeColor
             : stackBtn.focused ? Util.alpha(stackBtn.tint, 0.95)
             : Util.alpha(root.barFg, root.stackOpen ? 0.8 : (root.stackOccupied ? 0.5 : 0.28))
           fillColor: stackBtn.solid ? Util.alpha(stackBtn.tint, 0.92)
@@ -6181,6 +6433,12 @@ BarWidget {
             : Util.alpha(root.barFg, root.stackOpen ? 0.18 : (root.stackOccupied ? 0.12 : 0.06))
           PathSvg { path: root.panelPath(stackBtn.width, stackBtn.height) }
         }
+      }
+
+      // A card inside the stack has an app asking for attention.
+      AttentionDot {
+        shown: stackBtn.attention
+        tone: stackBtn.activeColor
       }
 
       // Soft glow while the active workspace is inside.
@@ -6346,6 +6604,7 @@ BarWidget {
           readonly property string tintHex: root.customColor(modelData)
           readonly property color tint: tintHex !== "" ? tintHex : Color.accent
           readonly property bool solid: focused && root.solidActive
+          readonly property bool attention: root.urgentIds.indexOf(modelData) !== -1
           readonly property color onTint: root.contrastOn(tint)
           readonly property bool hovered: stackRowMouse.containsMouse
           // 0 → 1 as the row is dealt in: each row fades in and settles
@@ -6407,6 +6666,7 @@ BarWidget {
               ShapePath {
                 strokeWidth: stackRow.solid || stackRow.held ? 2 : 1
                 strokeColor: stackRow.held && !stackRow.solid ? Color.accent
+                  : stackRow.attention ? Color.urgent
                   : stackRow.solid ? Qt.lighter(stackRow.tint, 1.3)
                   : stackRow.focused ? Util.alpha(stackRow.tint, 0.95)
                   : stackRow.tintHex !== "" ? Util.alpha(stackRow.tint, stackRow.hovered ? 1 : (stackRow.occupied ? 0.7 : 0.4))

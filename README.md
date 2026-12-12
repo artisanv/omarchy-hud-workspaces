@@ -68,6 +68,13 @@ tested one, and problems are written to `~/.local/state/hud-workspaces/log`.
   cards survive a reboot's fresh start in the backups.
 - **A Setup tab.** Hyprland integration, Backup and the log are on their own tab, so
   Settings is just preferences.
+- **A card tells you when an app wants you.** A small light on the card (or on the
+  stack chip, for a card inside it) when an app on another workspace asks for attention.
+- **Fresh start, without the surprise.** When a restart clears your named cards, the
+  panel says how many and offers **Bring them back**, **Keep it fresh** or **Stop
+  clearing at startup**.
+- **Window drop on any screen.** Dropping a window on the bar of a second monitor lands
+  on the card under the pointer. (Not tried on a second monitor yet: tell us if it misses.)
 - **Fixes.** The card editor always shows (and saves) the card you opened it on, also
   when you right-click another card while it is open. Deleting a room or profile takes
   two presses. A card whose apps are being closed for a profile keeps its name until
@@ -740,7 +747,13 @@ the MIT licence; keep it with this plugin, or remove it from your own fork.
 
 ## Changelog
 
-- **1.21.0**: **Setup changes are transactional** (marketplace review): `ws-setup install`,
+- **1.21.0**: **Also:** attention light on cards and the stack chip (Hyprland's
+  urgent flag); a fresh start reports what it cleared and offers it back; room and
+  profile cards on 6-10 stay on the bar before their apps open; **Keep the card** while
+  "Close apps & delete" is waiting; a window drop is tested in its own screen's
+  coordinates; saves can no longer queue behind a helper that hangs (45 s limit) and
+  wait for the fallback writer on shells without `updateEntryInline`; one `ws-step
+  apply` per burst of setting changes; the bar is measured less often when nothing moves. **Setup changes are transactional** (marketplace review): `ws-setup install`,
   `drop` and `remove` need a backup of every file that compares equal to its original
   before anything is edited, replace files in one step each, and only commit (remembered
   options, hook, the "done" message) after Hyprland acknowledged the reload, reports no
