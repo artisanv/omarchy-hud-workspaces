@@ -30,7 +30,8 @@
 # without running `remove` can't leave dead keys. The stock workspace swipe
 # line in input.lua is commented out inside the same kind of markers and
 # uncommented again by `remove`. Hand-pasted snippets from the README of
-# earlier versions are recognised and moved into the managed file.
+# earlier versions are taken out when they are still exactly as published;
+# changed ones are left alone and named.
 #
 # Nothing is edited without a verified copy: every file a run may change
 # is first copied to ~/.config/omarchy/hud-workspaces/backups (last 20
@@ -42,7 +43,9 @@
 # bindings. Otherwise every file is put back and compared with its copy,
 # and Hyprland must be running what it ran before, before "restored" is
 # reported. One run at a time (a lock), and a run that is interrupted
-# puts things back the same way.
+# puts things back the same way. A file that something else changed while
+# the run was going on is never written over, neither by an edit nor by
+# the way back: it is left as it is and named.
 #
 # Exit status: 0 done and confirmed · 1 failed, nothing changed (or the
 # previous config is back and verified) · 2 usage · 3 `drop` without an
@@ -175,6 +178,13 @@ backup_dir=$state_dir/backups
 tx_files=()      # every path this run may change
 tx_saved=()      # its verified copy; "" = the file did not exist before
 tx_unrestored=() # filled by rollback: what could not be put back
+# The content each file is known to have: what the snapshot saw, then what
+# this run last wrote ("absent" = no file). Anything else found there was
+# put there by something else, and is not this run's to write over.
+declare -A tx_known=()
+declare -A tx_writing=() # what a write is putting there right now (see put)
+declare -A tx_real=()    # where each file really was when it was copied
+tx_tmps=()               # temporary files put created and may have left
 tx_open=0        # 1 between the snapshot and the commit
 hypr_errors=""
 pre_errors=""    # config errors Hyprland reported before the run
@@ -188,7 +198,7 @@ die() { echo "$1" >&2; log "$mode: $1"; exit "${2:-1}"; }
 # Everything a changing run needs must be there before it starts.
 need_tools() {
   local t
-  for t in jq hyprctl awk cmp flock mktemp; do
+  for t in jq hyprctl awk cmp flock mktemp sha256sum; do
     command -v "$t" >/dev/null 2>&1 || die "ws-setup needs '$t', which isn't installed; nothing changed."
   done
 }
@@ -221,15 +231,53 @@ tx_end() { tx_open=0; trap '' INT TERM HUP PIPE; }
 # keeps its link.
 real() { if [[ -L $1 ]]; then readlink -f -- "$1"; else printf '%s\n' "$1"; fi; }
 
+# The content of a file as one word: its SHA-256, or "absent".
+state_of() {
+  local h
+  [[ -e $1 ]] || { echo absent; return 0; }
+  h=$(sha256sum -- "$1" 2>/dev/null) || return 1
+  printf '%s\n' "${h%% *}"
+}
+
+# Is the file still what this run last saw or wrote there? A file the run
+# copied must also still be the same file: if it became a link, or its
+# link points somewhere else now, what is there is not this run's.
+# (Files the run has no record of are not checked.)
+untouched() {
+  local f now
+  f=$(real "$1") && [[ -n $f ]] || return 1
+  if [[ -n ${tx_real[$1]:-} && ${tx_real[$1]} != "$f" ]]; then return 1; fi
+  [[ -n ${tx_known[$f]:-} ]] || return 0
+  now=$(state_of "$f") || return 1
+  [[ $now == "${tx_known[$f]}" || ( -n ${tx_writing[$f]:-} && $now == "${tx_writing[$f]}" ) ]]
+}
+
 # put <file>: replace a file with stdin in one step, keeping its mode.
-# Returns 1, leaving the file as it was, if anything fails.
+# Returns 1, leaving the file as it was, if anything fails, and also if
+# the file is no longer what this run last saw there: something else
+# changed it meanwhile, and that change is not to be lost.
 put() {
-  local f tmp
+  local f tmp new
   f=$(real "$1") && [[ -n $f ]] || return 1
   tmp=$(mktemp -- "$f.hud.XXXXXX") || return 1
+  tx_tmps+=("$tmp")
   if cat >"$tmp" && { if [[ -e $f ]]; then chmod --reference="$f" -- "$tmp"; else chmod 644 -- "$tmp"; fi; } &&
-      mv -f -- "$tmp" "$f"; then
-    return 0
+      new=$(state_of "$tmp"); then
+    # Checked right before the rename, the last moment it can be.
+    if ! untouched "$1"; then
+      fail_why="$1 was changed by something else while ws-setup was running; it was left as it is"
+      rm -f -- "${tmp:?}"
+      return 1
+    fi
+    # Noted before the rename, so a run that is interrupted right after
+    # it still knows this content as its own.
+    tx_writing[$f]=$new
+    if mv -f -- "$tmp" "$f"; then
+      tx_known[$f]=$new
+      unset "tx_writing[$f]"
+      return 0
+    fi
+    unset "tx_writing[$f]"
   fi
   rm -f -- "${tmp:?}"
   return 1
@@ -254,7 +302,7 @@ rewrite() {
 # Returns 1 if any copy can't be made or checked; nothing has been changed
 # at that point.
 snapshot() {
-  local f b
+  local f b t
   ( umask 077; mkdir -p -- "$backup_dir" ) 2>/dev/null
   [[ -d $backup_dir && -w $backup_dir ]] || return 1
   for f in "$@"; do
@@ -267,9 +315,14 @@ snapshot() {
       fi
       tx_files+=("$f")
       tx_saved+=("$b")
+      # What the file holds, taken from the verified copy.
+      t=$(real "$f") && [[ -n $t ]] && tx_known[$t]=$(state_of "$b") && [[ -n ${tx_known[$t]} ]] || return 1
+      tx_real[$f]=$t
     else
       tx_files+=("$f")
       tx_saved+=("")
+      t=$(real "$f") && [[ -n $t ]] && tx_known[$t]=absent || return 1
+      tx_real[$f]=$t
     fi
   done
 }
@@ -302,28 +355,58 @@ drop_copies() {
 }
 
 # rollback: put every snapshotted file back the way it was and check each
-# one. Returns 0 only when every file is verified to be in its previous
-# state; otherwise tx_unrestored lists what needs a look.
+# one. Only what this run wrote is undone: a file that holds something
+# else by now was changed by something else meanwhile, so it is left as
+# it is and listed. Returns 0 only when every file is verified to be in
+# its previous state; otherwise tx_unrestored lists what needs a look.
 rollback() {
-  local i f b t rc=0
+  local i f b t now mine rc=0
   tx_unrestored=()
+  # Temporary files a replacement that was cut short may have left: only
+  # the ones this run made.
+  for t in ${tx_tmps[@]+"${tx_tmps[@]}"}; do
+    [[ -n $t ]] && rm -f -- "$t" 2>/dev/null
+  done
   for i in "${!tx_files[@]}"; do
     f=${tx_files[i]} b=${tx_saved[i]}
-    # A replacement that was cut short may have left its temporary file.
-    t=$(real "$f") && [[ -n $t ]] && rm -f -- "${t:?}".hud.?????? 2>/dev/null
+    t=$(real "$f") && [[ -n $t ]] || { tx_unrestored+=("$f (couldn't be looked at)"); rc=1; continue; }
+    if [[ $t != "${tx_real[$f]:-$t}" ]]; then
+      tx_unrestored+=("$f (it is a different file than when the run began: a link was put there or changed, so it was left as it is${b:+; your copy from before: $b})")
+      rc=1
+      continue
+    fi
+    now=$(state_of "$t") || { tx_unrestored+=("$f (couldn't be read${b:+; your copy: $b})"); rc=1; continue; }
+    # This run's own content: what it last wrote, or was writing when it
+    # was interrupted.
+    mine=0
+    [[ $now == "${tx_known[$t]:-}" || ( -n ${tx_writing[$t]:-} && $now == "${tx_writing[$t]}" ) ]] && mine=1
     if [[ -n $b ]]; then
-      cmp -s -- "$b" "$f" 2>/dev/null && continue
-      if ! put "$f" <"$b" || ! chmod --reference="$b" -- "$f" || ! cmp -s -- "$b" "$f"; then
+      cmp -s -- "$b" "$t" 2>/dev/null && continue
+      if (( ! mine )); then
+        tx_unrestored+=("$f (changed by something else during the run, so it was left as it is; your copy from before: $b)")
+        rc=1
+        continue
+      fi
+      tx_known[$t]=$now
+      if ! put "$f" <"$b" || ! chmod --reference="$b" -- "$t" || ! cmp -s -- "$b" "$t"; then
         tx_unrestored+=("$f (your copy: $b)")
         rc=1
       fi
     else
+      [[ $now == absent ]] && continue
+      if (( ! mine )); then
+        tx_unrestored+=("$f (wasn't there before the run, and something else changed it since, so it was left as it is)")
+        rc=1
+        continue
+      fi
       # Through a link it is the file behind it that goes (the link was
       # there before, pointing at nothing).
-      t=$(real "$f") && [[ -n $t ]] && rm -f -- "${t:?}" 2>/dev/null
-      if [[ -e $f ]]; then
+      rm -f -- "${t:?}" 2>/dev/null
+      if [[ -e $t ]]; then
         tx_unrestored+=("$f (was not there before; delete it)")
         rc=1
+      else
+        tx_known[$t]=absent
       fi
     fi
   done
@@ -404,8 +487,9 @@ hypr_live() {
 # ran to its end in this reload (or, for removed, is no longer loaded) and
 # Hyprland runs the expected bindings; 1 = no acknowledgement; 2 = config
 # errors; 3 = reloaded, but it isn't running what was just written.
+keys_kept=0
 confirm() {
-  local want=$1 try
+  local want=$1 try live
   # Forget that the generated file ever ran, so "it ran" below can only be
   # true because of this reload: an install that changes nothing in the
   # bindings can't pass on what was loaded before.
@@ -413,7 +497,12 @@ confirm() {
   hypr_reload || return 1
   errors_settled || return $?
   for try in 1 2 3 4 5; do
-    [[ $(hypr_live) == "$want" ]] && hypr_ran "$want" && return 0
+    live=$(hypr_live)
+    # A changed README snippet that was left in bindings.lua still binds
+    # the card keys after a remove: then "removed" is the generated file
+    # no longer loaded and its drop bind gone.
+    [[ $want == removed && $keys_kept == 1 && $live == nodrop ]] && live=removed
+    [[ $live == "$want" ]] && hypr_ran "$want" && return 0
     sleep 0.4
   done
   return 3
@@ -435,7 +524,7 @@ undo_and_exit() {
   trap '' INT TERM HUP
   tx_open=0
   if ! rollback; then
-    echo "$why, and the previous files could NOT all be put back:" >&2
+    echo "$why, and not every file is back as it was. These need a look:" >&2
     printf '  %s\n' "${tx_unrestored[@]}" >&2
     [[ -n $errors ]] && echo "$errors" >&2
     log "$mode: $why; restore FAILED for: ${tx_unrestored[*]}"
@@ -480,80 +569,190 @@ preflight() {
     die "Can't read Hyprland's key bindings to check the result afterwards; nothing changed."
 }
 
-# Remove the README snippets earlier versions asked people to paste.
-# A file is rewritten only if that really removes the snippet.
-# The snippets are recognised by their own lines. A plain use of ws-step
-# (your own binds, like the example in the README) is not one of them.
-legacy_bindings='^-- HUD Workspaces: Super\+<number>|^local hud_ws_step'
-legacy_input='^-- 3-finger swipe follows HUD Workspaces|^-- Drag a window and drop it on a workspace number in the bar|Drop dragged window on bar workspace|ws_step \.\. " swipe (left|right)"'
+# ---- Snippets from earlier READMEs -------------------------------------------
+# Versions 1.7 to 1.14 asked people to paste Lua into bindings.lua and
+# input.lua. These are those blocks, word for word as they were published.
+# ws-setup takes a block out only when the lines in the file are exactly
+# these, one after another: a block someone changed, or wrote their own
+# lines into, is theirs and is left alone. Then the run stops and names
+# the file (install), or carries on and says so (remove).
+block_keys() {
+  cat <<'LUA'
+local hud_ws_step = os.getenv("HOME") .. "/.config/omarchy/plugins/swordfish.workspaces/ws-step"
+for n = 1, 10 do
+  local key = "code:" .. tostring(n + 9)
+  hl.unbind("SUPER + " .. key)
+  hl.unbind("SUPER + SHIFT + " .. key)
+  hl.unbind("SUPER + SHIFT + ALT + " .. key)
+  o.bind("SUPER + " .. key, "Switch to card " .. n, hud_ws_step .. " slot " .. n)
+  o.bind("SUPER + SHIFT + " .. key, "Move window to card " .. n, hud_ws_step .. " move " .. n)
+  o.bind("SUPER + SHIFT + ALT + " .. key, "Move window silently to card " .. n, hud_ws_step .. " move-silent " .. n)
+end
+LUA
+}
 
-# While a snippet is being skipped its lines are held, and given back if
-# a line doesn't look like part of it (a comment, its own `local`, the
-# loop or call it consists of, an indented line) or its end never comes:
-# an edited snippet can't take the lines after it. It then still counts
-# as present, and the run stops with the reason.
+block_swipe() {
+  cat <<'LUA'
+hl.gesture({ fingers = 3, direction = "left", action = function() hl.exec_cmd(ws_step .. " swipe left") end })
+hl.gesture({ fingers = 3, direction = "right", action = function() hl.exec_cmd(ws_step .. " swipe right") end })
+LUA
+}
+
+# The line the swipe block was published with. It is also what your own
+# binds may start with (the README's example), so it only goes when
+# nothing else in the file uses ws_step.
+swipe_local='local ws_step = os.getenv("HOME") .. "/.config/omarchy/plugins/swordfish.workspaces/ws-step"'
+
+block_drop_1() {
+  cat <<'LUA'
+local workspaceDropWindow
+
+hl.bind("mouse:272", function()
+  workspaceDropWindow = hl.get_active_window()
+end, { non_consuming = true, description = "Track drag origin for workspace drop" })
+
+hl.bind("mouse:272", function()
+  local origin = workspaceDropWindow
+  workspaceDropWindow = nil
+  if not origin then return end
+
+  -- The bar is a 26px layer surface at the top; anything further down is a
+  -- normal drop back onto the workspace.
+  local cursor = hl.get_cursor_pos()
+  if cursor.y > 40 then return end
+
+  -- A real window drag leaves the dragged window focused. A drag that was
+  -- really a text selection or a slider pull does not move focus.
+  local window = hl.get_active_window()
+  if not window or window.address ~= origin.address then return end
+
+  hl.dispatch(hl.dsp.event("wsdrag," .. window.address .. "," .. cursor.x .. "," .. cursor.y))
+end, { drag = true, ignore_mods = true, non_consuming = true, description = "Drop dragged window on bar workspace" })
+LUA
+}
+
+block_drop_2() {
+  cat <<'LUA'
+local workspaceDropWindow
+
+local workspaceDropAt
+
+hl.bind("mouse:272", function()
+  workspaceDropWindow = hl.get_active_window()
+  -- Where the window was when the button went down: a real window drag
+  -- (Super + drag) moves it, a drag inside it (tab, text, file) does not.
+  workspaceDropAt = workspaceDropWindow and { x = workspaceDropWindow.at.x, y = workspaceDropWindow.at.y } or nil
+end, { non_consuming = true, description = "Track drag origin for workspace drop" })
+
+hl.bind("mouse:272", function()
+  local origin = workspaceDropWindow
+  workspaceDropWindow = nil
+  if not origin then return end
+
+  -- The bar is a 26px layer surface at the top; anything further down is a
+  -- normal drop back onto the workspace.
+  local cursor = hl.get_cursor_pos()
+  if cursor.y > 40 then return end
+
+  -- A real window drag leaves the dragged window focused. A drag that was
+  -- really a text selection or a slider pull does not move focus.
+  local window = hl.get_active_window()
+  if not window or window.address ~= origin.address then return end
+
+  -- Dragging a tab, text or a file inside the focused window up to the top
+  -- edge used to move that window too. Only act if the window itself moved.
+  local startAt = workspaceDropAt
+  workspaceDropAt = nil
+  if not startAt or (window.at.x == startAt.x and window.at.y == startAt.y) then return end
+
+  hl.dispatch(hl.dsp.event("wsdrag," .. window.address .. "," .. cursor.x .. "," .. cursor.y))
+end, { drag = true, ignore_mods = true, non_consuming = true, description = "Drop dragged window on bar workspace" })
+LUA
+}
+
+# Lines that only those blocks have: how a file is known to still hold
+# one (changed or not). Your own binds that call ws-step don't have them.
+legacy_bindings='hud_ws_step'
+legacy_input='ws_step \.\. " swipe (left|right)"|Drop dragged window on bar workspace|Track drag origin for workspace drop'
+
+# without_block <block function>: stdin without every run of lines that is
+# exactly that block. Lines are compared whole; nothing else is dropped.
+without_block() {
+  awk '
+    NR == FNR { want[++m] = $0; next }
+    { line[++n] = $0 }
+    END {
+      i = 1
+      while (i <= n) {
+        hit = (m > 0 && i + m - 1 <= n)
+        for (j = 1; hit && j <= m; j++) if (line[i + j - 1] != want[j]) hit = 0
+        if (hit) i += m
+        else { print line[i]; i++ }
+      }
+    }
+  ' <("$1") -
+}
+
+# strip_legacy [lenient]: take the published blocks out of bindings.lua
+# and input.lua. A file that still has snippet lines afterwards holds a
+# changed copy: nothing of it is touched, and the run stops with the
+# reason (or, lenient, goes on and reports it in legacy_left).
+legacy_left=""
 strip_legacy() {
-  local tmp rc=0
-  if [[ -f $bindings ]] && grep -qE -- "$legacy_bindings" "$bindings"; then
-    tmp=$(mktemp) || return 1
-    if ! awk '
-      function give_back(   i) { for (i = 1; i <= n; i++) print held[i]; n = 0; skip = 0; inblock = 0 }
-      !skip && /^-- HUD Workspaces: Super\+<number>/ { skip = 1; n = 0 }
-      skip { held[++n] = $0 }
-      skip && /^local hud_ws_step/ { inblock = 1 }
-      skip && inblock && /^end$/ { skip = 0; inblock = 0; n = 0; next }
-      skip && (n > 30 || !/^(--|local hud_ws_step|for |[ \t]|$)/) { give_back(); next }
-      !skip
-      END { if (skip) give_back() }
-    ' "$bindings" >"$tmp" || grep -qE -- "$legacy_bindings" "$tmp"; then
-      # Left in, it would bind the keys a second time: say so and stop.
-      fail_why="The HUD Workspaces lines pasted into $bindings by hand couldn't be taken out automatically (delete them and try again)"
-      rc=1
+  local lenient=${1:-} tmp out f rc=0
+  for f in "$bindings" "$input"; do
+    [[ -f $f ]] || continue
+    if [[ $f == "$bindings" ]]; then
+      grep -qE -- "$legacy_bindings" "$f" || continue
     else
-      put "$bindings" <"$tmp" || rc=1
+      grep -qE -- "$legacy_input" "$f" || continue
     fi
-    rm -f -- "${tmp:?}"
+    tmp=$(mktemp) || return 1
+    out=$(mktemp) || { rm -f -- "${tmp:?}"; return 1; }
+    if [[ $f == "$bindings" ]]; then
+      without_block block_keys <"$f" >"$tmp" || rc=1
+    else
+      without_block block_swipe <"$f" | without_block block_drop_2 | without_block block_drop_1 >"$tmp" || rc=1
+      # The swipe block's own first line, unless something of yours uses it.
+      if (( rc == 0 )) && ! cmp -s -- "$f" "$tmp" && [[ $(grep -c 'ws_step' "$tmp") == 1 ]] &&
+          grep -qxF -- "$swipe_local" "$tmp"; then
+        grep -vxF -- "$swipe_local" "$tmp" >"$out"
+        cat -- "$out" >"$tmp" || rc=1
+      fi
+    fi
+    if (( rc == 0 )) && ! cmp -s -- "$f" "$tmp"; then
+      put "$f" <"$tmp" || rc=1
+    fi
+    rm -f -- "${tmp:?}" "${out:?}"
     (( rc == 0 )) || return 1
-  fi
-  if [[ -f $input ]] && grep -qE -- "$legacy_input" "$input"; then
-    tmp=$(mktemp) || return 1
-    if ! awk '
-      function give_back(   i) { for (i = 1; i <= n; i++) print held[i]; n = 0; skip = 0 }
-      !skip && /^-- 3-finger swipe follows HUD Workspaces/ { skip = 1; n = 0 }
-      !skip && /^-- Drag a window and drop it on a workspace number in the bar/ { skip = 2; n = 0 }
-      skip { held[++n] = $0 }
-      skip == 1 && /ws_step \.\. " swipe right"/ { skip = 0; n = 0; next }
-      skip == 2 && /Drop dragged window on bar workspace/ { skip = 0; n = 0; next }
-      skip == 1 && !/^(--|local |hl\.gesture\(|[ \t]|$)/ { give_back(); next }
-      skip == 2 && !/^(--|local |hl\.bind\(|end|[ \t]|[})]|$)/ { give_back(); next }
-      skip && n > 60 { give_back(); next }
-      !skip
-      END { if (skip) give_back() }
-    ' "$input" >"$tmp" || grep -qE -- "$legacy_input" "$tmp"; then
-      fail_why="The HUD Workspaces lines pasted into $input by hand couldn't be taken out automatically (delete them and try again)"
-      rc=1
-    else
-      put "$input" <"$tmp" || rc=1
+    # Still there: a copy that was changed. It stays exactly as it is.
+    if { [[ $f == "$bindings" ]] && grep -qE -- "$legacy_bindings" "$f"; } ||
+        { [[ $f == "$input" ]] && grep -qE -- "$legacy_input" "$f"; }; then
+      if [[ -n $lenient ]]; then
+        legacy_left=${legacy_left:+$legacy_left, }$f
+      else
+        fail_why="$f has lines from an old HUD Workspaces README that were changed since. ws-setup only takes them out when they are exactly as published, so they were left alone: delete them yourself (they bind the same keys or swipe a second time) and try again"
+        return 1
+      fi
     fi
-    rm -f -- "${tmp:?}"
-  fi
-  return $rc
+  done
+  return 0
 }
 
 legacy_present() {
   grep -qsE -- "$legacy_bindings" "$bindings" || grep -qsE -- "$legacy_input" "$input"
 }
 
-# Comment the stock swipe out inside markers (also adopts the bare
-# "-- hl.gesture(...)" left by the old README instructions).
+# Comment the stock swipe out inside markers. A stock line that is
+# commented out already, without markers, was not switched off by
+# ws-setup: it stays as it is, here and on remove.
 stock_gesture_off() {
   [[ -f $input ]] || return 0
   if ! grep -qF -- "$gesture_begin" "$input"; then
     rewrite "$input" -v g="$stock_gesture" -v b="$gesture_begin" -v e="$end_mark" '
-      !done && ($0 == g || $0 == "-- " g) {
+      !done && $0 == g {
         print b; print "-- " g; print e; done = 1; next
       }
-      /^-- Disabled: steps by workspace number, not by the bar/ { next }
       { print }
     ' || return 1
   fi
@@ -578,13 +777,6 @@ stock_gesture_on() {
       inside && $0 == e { inside = 0; next }
       inside && $0 == "-- " g { if (!have) print g; next }
       inside { inside = 0 }
-      { print }
-    ' || return 1
-  fi
-  # A plain stock line if the old README had it commented without markers.
-  if ! stock_gesture_active && grep -qxF -- "-- $stock_gesture" "$input"; then
-    rewrite "$input" -v g="$stock_gesture" '
-      !done && $0 == "-- " g { print g; done = 1; next }
       { print }
     ' || return 1
   fi
@@ -662,17 +854,43 @@ write_state() {
   return $rc
 }
 
-install_hook() {
-  mkdir -p -- "${hook%/*}" || return 1
-  put "$hook" <<EOF || return 1
+hook_text() {
+  cat <<EOF
 #!/usr/bin/env bash
 # HUD Workspaces: put the Hyprland integration back if an update reverted it.
 script=\$HOME/.config/omarchy/plugins/swordfish.workspaces/ws-setup
 [[ -x \$script ]] && "\$script" reapply --quiet
 exit 0
 EOF
+}
+
+# Is the hook file the one ws-setup writes, word for word? One that was
+# edited is the user's: it is neither replaced nor deleted.
+hook_is_ours() {
+  [[ -f $hook ]] && cmp -s -- "$hook" <(hook_text)
+}
+
+install_hook() {
+  mkdir -p -- "${hook%/*}" || return 1
+  if [[ -e $hook ]] && ! hook_is_ours; then
+    hook_note="The post-update hook was edited, so it was left as it is: $hook"
+    return 0
+  fi
+  hook_text | put "$hook" || return 1
   chmod +x -- "$hook"
 }
+
+# Delete the hook, if it is still the one ws-setup wrote.
+drop_hook() {
+  [[ -e $hook || -L $hook ]] || return 0
+  if ! hook_is_ours; then
+    hook_note="The post-update hook was edited, so it was left in place; delete it yourself if you don't want it: $hook"
+    return 0
+  fi
+  rm -f -- "${hook:?}"
+  [[ ! -e $hook ]]
+}
+hook_note=""
 
 status_json() {
   local installed=false current=false legacy=false stock=false hookp=false drop_on=false
@@ -735,12 +953,12 @@ do_install() {
   if (( auto )); then
     install_hook || warn=${warn:+$warn; }"the post-update hook couldn't be written"
   else
-    rm -f -- "${hook:?}"
-    [[ ! -e $hook ]] || warn=${warn:+$warn; }"the post-update hook couldn't be removed ($hook)"
+    drop_hook || warn=${warn:+$warn; }"the post-update hook couldn't be removed ($hook)"
   fi
   prune_backups
-  log "installed (drop=$drop)${warn:+, but $warn}"
+  log "installed (drop=$drop)${warn:+, but $warn}${hook_note:+; $hook_note}"
   [[ -n $warn ]] && die "The integration is installed and running, but $warn." 5
+  [[ -n $hook_note ]] && say "$hook_note"
   say "HUD Workspaces Hyprland integration installed (window drop: $([[ $drop == 1 ]] && echo on || echo off))."
   say "Backups of the edited files: $backup_dir"
 }
@@ -775,8 +993,13 @@ do_set_drop() {
 remove_gen() {
   local target
   target=$(real "$gen") && [[ -n $target ]] || return 1
+  if ! untouched "$gen"; then
+    fail_why="$gen was changed by something else while ws-setup was running; it was left as it is"
+    return 1
+  fi
   rm -f -- "${target:?}"
-  [[ ! -e $target ]]
+  [[ ! -e $target ]] || return 1
+  tx_known[$target]=absent
 }
 
 do_remove() {
@@ -786,21 +1009,35 @@ do_remove() {
   snapshot "$main" "$input" "$bindings" "$gen" ||
     { drop_copies; die "Couldn't make a verified backup of your Hyprland config in $backup_dir; nothing changed."; }
   tx_begin
-  if ! { strip_legacy && remove_loader && stock_gesture_on && remove_gen; }; then
+  if ! { strip_legacy lenient && remove_loader && stock_gesture_on && remove_gen; }; then
     undo_and_exit "${fail_why:-A config file could not be written}"
   fi
+  # A changed snippet that stays in bindings.lua goes on binding the keys.
+  [[ $legacy_left == *"$bindings"* ]] && keys_kept=1
   confirm removed || undo_and_exit "$(why_unconfirmed $?)"
   tx_end
   # Confirmed: a link that pointed at the generated file, the hook and the
   # remembered options go too.
   [[ -L $gen ]] && rm -f -- "${gen:?}"
-  rm -f -- "${hook:?}" "${state:?}"
+  local hook_gone=1
+  drop_hook || hook_gone=0
+  rm -f -- "${state:?}"
   prune_backups
-  if [[ -e $hook || -e $state ]]; then
+  if (( ! hook_gone )) || [[ -e $state ]]; then
     die "The integration is removed and Hyprland confirmed it, but $hook or $state couldn't be deleted." 5
   fi
-  log "removed"
-  say "HUD Workspaces Hyprland integration removed; stock keys and swipe are back."
+  [[ -n $hook_note ]] && say "$hook_note"
+  log "removed${legacy_left:+ (changed README snippet left in: $legacy_left)}"
+  [[ -n $legacy_left ]] &&
+    say "Left alone, because they were changed since they were pasted: the old HUD Workspaces lines in $legacy_left. Delete them yourself if you don't want them."
+  if [[ -f $input ]] && ! stock_gesture_active && grep -qxF -- "-- $stock_gesture" "$input"; then
+    say "The stock 3-finger swipe line in $input is commented out, and not by ws-setup, so it was left that way."
+  fi
+  if (( keys_kept )); then
+    say "HUD Workspaces Hyprland integration removed. Super+number stays bound by the lines left in $bindings."
+  else
+    say "HUD Workspaces Hyprland integration removed; stock keys and swipe are back."
+  fi
 }
 
 case $mode in

@@ -620,12 +620,13 @@ BarWidget {
   }
 
   // Import, restore and undo replace saved cards, rooms and profiles.
-  // ws-settings first keeps what is there now (so Undo can put it back),
-  // and the notice comes from how the command really ended.
+  // ws-settings commits and checks the copy Undo uses before it replaces
+  // anything, and says so itself: the notice is its own line, and nothing
+  // about Undo is added here. The Undo button follows `ws-settings status`.
   function settingsReplaced(what) {
     return function(code, out, err) {
       var first = String(code === 0 ? out : err).trim().split("\n")[0].slice(0, 360)
-      if (code === 0) root.backupNotice = (first !== "" ? first : what + " done.") + " Undo puts back what you had."
+      if (code === 0) root.backupNotice = first !== "" ? first : what + " done."
       else root.backupNotice = first !== "" ? first : what + " failed; nothing was changed. See the log."
       if (code !== 0) root.logLine(what.toLowerCase() + " failed (exit " + code + ")")
       root.refreshStatus(false)
@@ -811,6 +812,9 @@ BarWidget {
     var dir = String(root.setting("iconDir", "") || "")
     var home = Quickshell.env("HOME")
     if (dir.indexOf("~/") === 0) dir = home + dir.slice(1)
+    // The folder is created and opened, so only a plain absolute path
+    // counts; anything else (a URL, a relative path, "..") is the default.
+    if (dir.charAt(0) !== "/" || /[\u0000-\u001f\u007f]/.test(dir) || /(^|\/)\.\.(\/|$)/.test(dir)) dir = ""
     if (dir === "") dir = (Quickshell.env("XDG_CONFIG_HOME") || home + "/.config") + "/omarchy/hud-icons"
     return dir.replace(/\/+$/, "")
   }
@@ -1704,6 +1708,11 @@ BarWidget {
   function openRoom(index) {
     var room = root.rooms[index]
     if (!room) return
+    // From an imported file: its commands are shown in full and confirmed first.
+    if (root.needsReview(room)) {
+      root.showReview("room:" + index)
+      return
+    }
     var id = root.freeWorkspaceId(-1)
     if (id < 0) {
       root.roomNotice = "No free workspace (all 10 are in use)."
@@ -1749,20 +1758,206 @@ BarWidget {
     onTriggered: root.armedDelete = ""
   }
 
-  // What Open will start, word for word: the saved commands, not the app
-  // names shown in the list (which come from the window class).
-  function roomCommands(room) {
-    var raw = room && room.apps ? room.apps : []
-    var lines = []
-    for (var i = 0; i < (raw.length || 0) && lines.length < 12; i++) {
-      var argv = raw[i] && raw[i].argv ? raw[i].argv : null
-      var words = []
-      for (var a = 0; argv && a < (argv.length || 0); a++) words.push(String(argv[a]))
-      if (words.length === 0 && raw[i] && typeof raw[i].cmd === "string") words = [raw[i].cmd]
-      if (words.length > 0) lines.push(words.join(" ").slice(0, 160))
+  // ---- Everything a room or profile starts, in full ----
+  // The list comes from `ws-room preview`: the code and the limits the
+  // launch itself uses, so what is shown is what would run, every word of
+  // it. A room or profile that came from an imported file starts nothing
+  // until that list was shown and confirmed; confirming is for exactly
+  // what was shown (the same data, compared again at that moment).
+  property string reviewKey: ""      // "room:<index>" or "profile:<index>"
+  property string reviewState: ""    // loading | ready | toolong | failed
+  property string reviewText: ""
+  property string reviewProblem: ""
+  property string reviewPayload: ""  // what the shown list was worked out from
+  readonly property int reviewMaxChars: 20000
+
+  function needsReview(item) {
+    if (!item) return false
+    if (item.imported === true) return true
+    var rooms = item.rooms || []
+    for (var i = 0; i < (rooms.length || 0); i++) {
+      if (rooms[i] && rooms[i].imported === true) return true
     }
-    if (lines.length === 0) return "No apps: opens just the card"
-    return "Starts:\n" + lines.join("\n")
+    return false
+  }
+
+  function reviewItem(key) {
+    var m = /^(room|profile):(\d+)$/.exec(String(key))
+    if (!m) return null
+    var item = m[1] === "room" ? root.rooms[Number(m[2])] : root.profiles[Number(m[2])]
+    return item ? item : null
+  }
+
+  // The rooms an open would hand to ws-room, in that order.
+  function reviewDeck(key) {
+    var item = root.reviewItem(key)
+    if (item === null) return ""
+    var rooms = String(key).indexOf("room:") === 0 ? [item] : (item.rooms || [])
+    var deck = []
+    for (var r = 0; r < (rooms.length || 0); r++) {
+      var apps = []
+      var raw = rooms[r] && rooms[r].apps ? rooms[r].apps : []
+      for (var a = 0; a < (raw.length || 0); a++) apps.push(raw[a])
+      deck.push({ name: String((rooms[r] && rooms[r].name) || ""), apps: apps })
+    }
+    return JSON.stringify(deck)
+  }
+
+  function showReview(key) {
+    if (commandPreview.running) return
+    var payload = root.reviewDeck(key)
+    if (payload === "") return
+    root.reviewKey = key
+    root.reviewState = "loading"
+    root.reviewText = ""
+    root.reviewProblem = ""
+    root.reviewPayload = ""
+    commandPreview.key = key
+    commandPreview.payload = payload
+    commandPreview.running = true
+  }
+
+  function toggleReview(key) {
+    if (root.reviewKey === key) root.closeReview()
+    else root.showReview(key)
+  }
+
+  function closeReview() {
+    root.reviewKey = ""
+    root.reviewState = ""
+    root.reviewText = ""
+    root.reviewProblem = ""
+    root.reviewPayload = ""
+  }
+
+  // The saved rooms or profiles changed under an open list: it is no
+  // longer about what the row holds, so it goes.
+  function recheckReview() {
+    if (root.reviewKey === "" || root.reviewPayload === "") return
+    if (root.reviewDeck(root.reviewKey) !== root.reviewPayload) root.closeReview()
+  }
+
+  onRoomsChanged: root.recheckReview()
+  onProfilesChanged: root.recheckReview()
+
+  Process {
+    id: commandPreview
+    property string key: ""
+    property string payload: ""
+    command: [root.roomScript, "preview", "-"]
+    stdinEnabled: true
+    stdout: StdioCollector { id: previewOut; waitForEnd: true }
+    onStarted: write(payload + "\n")
+    onExited: function(code) { root.previewDone(code, String(previewOut.text), key, payload) }
+  }
+
+  // Characters that would make the list read differently from what it
+  // holds (a line break inside a name or folder, direction overrides,
+  // zero-width marks) are shown as their codes.
+  function plainly(text) {
+    return String(text).replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, function(c) {
+      return "\\u" + ("0000" + c.charCodeAt(0).toString(16)).slice(-4)
+    })
+  }
+
+  function previewDone(code, text, key, payload) {
+    if (root.reviewKey !== key) return   // closed, or another one was asked for
+    var gated = root.needsReview(root.reviewItem(key))
+    var got = null
+    var sent = []
+    try {
+      got = JSON.parse(text)
+      sent = JSON.parse(payload)
+    } catch (e) {
+      got = null
+    }
+    var ok = code === 0 && Array.isArray(got) && Array.isArray(sent) && got.length === sent.length
+    var lines = []
+    for (var r = 0; ok && r < got.length; r++) {
+      var apps = got[r] && Array.isArray(got[r].apps) ? got[r].apps : null
+      if (apps === null || apps.length !== sent[r].apps.length) {
+        ok = false
+        break
+      }
+      if (sent.length > 1) {
+        if (r > 0) lines.push("")
+        lines.push("Card " + (r + 1) + (sent[r].name !== "" ? ": " + root.plainly(sent[r].name) : ""))
+      }
+      if (apps.length === 0) lines.push("No apps: just the card.")
+      for (var a = 0; a < apps.length; a++) {
+        var run = String(apps[a].run || "")
+        if (run !== "") {
+          lines.push((a + 1) + ". " + root.plainly(run))
+          lines.push("   in " + root.plainly(apps[a].cwd || ""))
+        } else {
+          lines.push((a + 1) + ". Not started here (the program is missing or the command isn't usable). Saved as:")
+          lines.push("   " + root.plainly(apps[a].saved || "(nothing)"))
+        }
+      }
+    }
+    if (!ok) {
+      root.reviewState = "failed"
+      root.reviewProblem = "The commands couldn't be worked out, so nothing was started. See the log."
+      root.logLine("command list failed (exit " + code + ")")
+      return
+    }
+    var all = lines.join("\n")
+    if (all.length > root.reviewMaxChars) {
+      root.reviewState = "toolong"
+      root.reviewProblem = "Its commands are " + all.length + " characters long, too long to show in full here" +
+        (gated ? ", so it can't be opened: nothing from an imported file runs unless all of it was shown. Delete it, or save it again from your own cards."
+               : ".")
+      return
+    }
+    root.reviewText = all
+    root.reviewPayload = payload
+    root.reviewState = "ready"
+  }
+
+  // "Run these commands": only for the list that is on screen. The mark
+  // the import left is cleared (that is the confirmation, kept), then the
+  // usual open runs.
+  function confirmReview() {
+    var key = root.reviewKey
+    var item = root.reviewItem(key)
+    if (item === null || root.reviewState !== "ready") return
+    if (root.reviewDeck(key) !== root.reviewPayload) {
+      root.showReview(key)
+      return
+    }
+    var index = Number(key.split(":")[1])
+    var isRoom = key.indexOf("room:") === 0
+    root.closeReview()
+    if (isRoom) {
+      root.clearImported("room", index)
+      root.openRoom(index)
+    } else {
+      root.clearImported("profile", index)
+      if (root.profileOnBar(root.profiles[index])) root.reopenProfile(index)
+      else root.requestProfile(index)
+    }
+  }
+
+  function clearImported(kind, index) {
+    function plain(room) {
+      var copy = {}
+      for (var k in room) if (k !== "imported") copy[k] = room[k]
+      return copy
+    }
+    if (kind === "room") {
+      var rooms = root.rooms.slice()
+      if (!rooms[index]) return
+      rooms[index] = plain(rooms[index])
+      root.persistRooms(rooms)
+      return
+    }
+    var profiles = root.profiles.slice()
+    if (!profiles[index]) return
+    var inner = []
+    var raw = profiles[index].rooms || []
+    for (var r = 0; r < (raw.length || 0); r++) inner.push(plain(raw[r]))
+    profiles[index] = { name: profiles[index].name, rooms: inner }
+    root.persistProfiles(profiles)
   }
 
   function deleteRoom(index) {
@@ -1829,7 +2024,10 @@ BarWidget {
           room.apps = apps
           rooms.push(room)
         }
-        return { name: String(p.name || "Profile").slice(0, 40), rooms: rooms }
+        var profile = { name: String(p.name || "Profile").slice(0, 40), rooms: rooms }
+        // Left by an import: asks, with its commands in full, before it first runs.
+        if (p.imported === true) profile.imported = true
+        return profile
       })
   }
   onSavedProfilesChanged: root.localProfiles = null
@@ -2280,6 +2478,10 @@ BarWidget {
   function requestProfile(index) {
     var p = root.profiles[index]
     if (!p) return
+    if (root.needsReview(p)) {
+      root.showReview("profile:" + index)
+      return
+    }
     root.profileNotice = ""
     if (root.profileOnBar(p)) {
       root.profileNotice = "\u201c" + p.name + "\u201d is already open."
@@ -2307,6 +2509,10 @@ BarWidget {
     root.profileConfirm = -1
     var p = root.profiles[index]
     if (!p || root.profileBusy || root.profileOnBar(p) || root.profileMatch(p).dupes.length > 0) return
+    if (root.needsReview(p)) {
+      root.showReview("profile:" + index)
+      return
+    }
     var rooms = []
     for (var r = 0; r < (p.rooms.length || 0); r++) rooms.push(p.rooms[r])
     // Cards already on the bar are reused (only their missing apps start);
@@ -2437,6 +2643,10 @@ BarWidget {
   function reopenProfile(index) {
     var p = root.profiles[index]
     if (!p || root.profileBusy || !root.profileOnBar(p)) return
+    if (root.needsReview(p)) {
+      root.showReview("profile:" + index)
+      return
+    }
     var rooms = []
     for (var r = 0; r < (p.rooms.length || 0); r++) rooms.push(p.rooms[r])
     var slots = root.profileSlots(p)
@@ -2531,7 +2741,9 @@ BarWidget {
   }
 
   function openIconFolder() {
-    Quickshell.execDetached(["sh", "-c", 'mkdir -p -- "$1" && xdg-open "$1"', "sh", root.iconDir])
+    // Opened as a file:// address, so it can only ever be a folder.
+    Quickshell.execDetached(["sh", "-c", 'mkdir -p -- "$1" && xdg-open "$2"', "sh", root.iconDir,
+      "file://" + root.iconDir.split("/").map(encodeURIComponent).join("/")])
   }
 
   // ---- Adding icons ----
@@ -5331,86 +5543,117 @@ BarWidget {
           id: roomRow
           required property var modelData
           required property int index
+          readonly property string key: "room:" + index
+          readonly property bool reviewing: root.reviewKey === key
+          readonly property bool fromImport: root.needsReview(modelData)
           width: roomsColumn.width
-          height: roomInfo.implicitHeight + Style.space(14)
+          height: roomBody.implicitHeight + Style.space(14)
           radius: Style.space(4)
-          color: "transparent"
+          color: reviewing ? Util.alpha(Commons.Color.accent, 0.08) : "transparent"
           border.width: 1
-          border.color: /^#[0-9a-fA-F]{6}$/.test(String(modelData.color || ""))
-            ? Util.alpha(modelData.color, 0.7) : Util.alpha(Commons.Color.foreground, 0.2)
+          border.color: reviewing ? Commons.Color.accent
+            : /^#[0-9a-fA-F]{6}$/.test(String(modelData.color || ""))
+              ? Util.alpha(modelData.color, 0.7) : Util.alpha(Commons.Color.foreground, 0.2)
 
           Column {
-            id: roomInfo
+            id: roomBody
             anchors.verticalCenter: parent.verticalCenter
             x: Style.space(8)
-            width: parent.width - Style.space(16) - roomButtons.width - Style.space(6)
-            spacing: Style.space(2)
+            width: parent.width - Style.space(16)
+            spacing: Style.space(6)
 
-            Row {
+            Item {
               width: parent.width
-              spacing: roomIcon.visible ? Style.space(6) : 0
+              height: Math.max(roomInfo.implicitHeight, roomButtons.height)
 
-              MarkIcon {
-                id: roomIcon
-                visible: source !== ""
+              Column {
+                id: roomInfo
                 anchors.verticalCenter: parent.verticalCenter
-                width: Style.font.body + 2
-                height: width
-                source: root.iconUrl(roomRow.modelData.icon)
-                tint: roomRow.modelData.iconTint === true
-                tintColor: Commons.Color.foreground
+                width: parent.width - roomButtons.width - Style.space(6)
+                spacing: Style.space(2)
+
+                Row {
+                  width: parent.width
+                  spacing: roomIcon.visible ? Style.space(6) : 0
+
+                  MarkIcon {
+                    id: roomIcon
+                    visible: source !== ""
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: Style.font.body + 2
+                    height: width
+                    source: root.iconUrl(roomRow.modelData.icon)
+                    tint: roomRow.modelData.iconTint === true
+                    tintColor: Commons.Color.foreground
+                  }
+
+                  Text {
+                    textFormat: Text.PlainText
+                    width: parent.width - (roomIcon.visible ? roomIcon.width + parent.spacing : 0)
+                    elide: Text.ElideRight
+                    text: (!roomIcon.visible && roomRow.modelData.emoji ? roomRow.modelData.emoji + "  " : "") +
+                      roomRow.modelData.name
+                    color: Commons.Color.foreground
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.body
+                    font.bold: true
+                    renderType: Text.NativeRendering
+                  }
+                }
+
+                Text {
+                  textFormat: Text.PlainText
+                  width: parent.width
+                  wrapMode: Text.WordWrap
+                  maximumLineCount: 2
+                  elide: Text.ElideRight
+                  text: root.roomSummary(roomRow.modelData)
+                  color: Util.alpha(Commons.Color.foreground, 0.6)
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  renderType: Text.NativeRendering
+                }
+
+                ImportedMark { visible: roomRow.fromImport }
               }
 
-              Text {
-                textFormat: Text.PlainText
-                width: parent.width - (roomIcon.visible ? roomIcon.width + parent.spacing : 0)
-                elide: Text.ElideRight
-                text: (!roomIcon.visible && roomRow.modelData.emoji ? roomRow.modelData.emoji + "  " : "") +
-                  roomRow.modelData.name
-                color: Commons.Color.foreground
-                font.family: Style.font.family
-                font.pixelSize: Style.font.body
-                font.bold: true
-                renderType: Text.NativeRendering
+              Row {
+                id: roomButtons
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.right: parent.right
+                spacing: Style.space(4)
+
+                Button {
+                  text: roomRow.fromImport ? "Review\u2026" : "Open"
+                  enabled: !(roomRow.fromImport && roomRow.reviewing)
+                  tooltipText: roomRow.fromImport ? "Shows every command it starts, then asks. Nothing runs yet." : ""
+                  onClicked: root.openRoom(roomRow.index)
+                }
+
+                Button {
+                  visible: !roomRow.fromImport
+                  text: roomRow.reviewing ? "Hide" : "Commands"
+                  tooltipText: "Everything this room starts, in full"
+                  onClicked: root.toggleReview(roomRow.key)
+                }
+
+                Button {
+                  readonly property bool armed: root.armedDelete === "room:" + roomRow.index
+                  text: armed ? "Delete?" : "\u2715"
+                  tooltipText: armed ? "Press again to delete this room" : "Delete this room"
+                  foreground: Commons.Color.urgent
+                  onClicked: {
+                    if (armed) root.deleteRoom(roomRow.index)
+                    else root.armDelete("room:" + roomRow.index)
+                  }
+                }
               }
             }
 
-            Text {
-              textFormat: Text.PlainText
-              width: parent.width
-              wrapMode: Text.WordWrap
-              maximumLineCount: 2
-              elide: Text.ElideRight
-              text: root.roomSummary(roomRow.modelData)
-              color: Util.alpha(Commons.Color.foreground, 0.6)
-              font.family: Style.font.family
-              font.pixelSize: Style.font.caption
-              renderType: Text.NativeRendering
-            }
-          }
-
-          Row {
-            id: roomButtons
-            anchors.verticalCenter: parent.verticalCenter
-            anchors.right: parent.right
-            anchors.rightMargin: Style.space(6)
-            spacing: Style.space(4)
-
-            Button {
-              text: "Open"
-              tooltipText: root.roomCommands(roomRow.modelData)
-              onClicked: root.openRoom(roomRow.index)
-            }
-
-            Button {
-              readonly property bool armed: root.armedDelete === "room:" + roomRow.index
-              text: armed ? "Delete?" : "\u2715"
-              tooltipText: armed ? "Press again to delete this room" : "Delete this room"
-              foreground: Commons.Color.urgent
-              onClicked: {
-                if (armed) root.deleteRoom(roomRow.index)
-                else root.armDelete("room:" + roomRow.index)
-              }
+            CommandReview {
+              visible: roomRow.reviewing
+              gated: roomRow.fromImport
+              what: "room"
             }
           }
         }
@@ -5498,12 +5741,15 @@ BarWidget {
           required property var modelData
           required property int index
           readonly property bool asking: root.profileConfirm === index
+          readonly property string key: "profile:" + index
+          readonly property bool reviewing: root.reviewKey === key
+          readonly property bool fromImport: root.needsReview(modelData)
           width: profilesColumn.width
           height: profileBody.implicitHeight + Style.space(14)
           radius: Style.space(4)
-          color: asking ? Util.alpha(Commons.Color.accent, 0.08) : "transparent"
+          color: asking || reviewing ? Util.alpha(Commons.Color.accent, 0.08) : "transparent"
           border.width: 1
-          border.color: asking ? Commons.Color.accent : Util.alpha(Commons.Color.foreground, 0.2)
+          border.color: asking || reviewing ? Commons.Color.accent : Util.alpha(Commons.Color.foreground, 0.2)
 
           Column {
             id: profileBody
@@ -5547,6 +5793,8 @@ BarWidget {
                   font.pixelSize: Style.font.caption
                   renderType: Text.NativeRendering
                 }
+
+                ImportedMark { visible: profileRow.fromImport }
               }
 
               Row {
@@ -5557,15 +5805,25 @@ BarWidget {
 
                 Button {
                   text: root.profileBusy ? "Opening\u2026"
+                    : profileRow.fromImport ? "Review\u2026"
                     : root.profileOnBar(profileRow.modelData) ? "Reopen apps"
                     : root.profilePartial(profileRow.modelData) ? "Restore" : "Open"
-                  enabled: !root.profileBusy
-                  tooltipText: root.profileOnBar(profileRow.modelData) ? "On the bar already: starts any of its apps that aren't open"
+                  enabled: !root.profileBusy && !(profileRow.fromImport && profileRow.reviewing)
+                  tooltipText: profileRow.fromImport ? "Shows every command it starts, then asks. Nothing runs yet."
+                    : root.profileOnBar(profileRow.modelData) ? "On the bar already: starts any of its apps that aren't open"
                     : root.profilePartial(profileRow.modelData) ? "Brings back only the cards you deleted" : ""
                   onClicked: {
+                    // Both ask first, with the full list, for one from an imported file.
                     if (root.profileOnBar(profileRow.modelData)) root.reopenProfile(profileRow.index)
                     else root.requestProfile(profileRow.index)
                   }
+                }
+
+                Button {
+                  visible: !profileRow.fromImport
+                  text: profileRow.reviewing ? "Hide" : "Commands"
+                  tooltipText: "Everything this profile starts, card by card, in full"
+                  onClicked: root.toggleReview(profileRow.key)
                 }
 
                 Button {
@@ -5579,6 +5837,12 @@ BarWidget {
                   }
                 }
               }
+            }
+
+            CommandReview {
+              visible: profileRow.reviewing
+              gated: profileRow.fromImport
+              what: "profile"
             }
 
             BodyText {
@@ -5649,6 +5913,7 @@ BarWidget {
       BodyText {
         text: "\u2022 Open a room from the Rooms tab to get its card and apps back.\n" +
           "\u2022 Saving again under the same name updates the room.\n" +
+          "\u2022 Commands shows everything a room or profile starts, in full. One that came from an imported file shows that list and asks before it first runs.\n" +
           "\u2022 Rooms reopen apps in the same folders, not their contents: Files windows and terminals come back in the folder they were in (a terminal as a fresh shell), browsers open a new window."
       }
 
@@ -5829,6 +6094,85 @@ BarWidget {
     }
     Behavior on scale {
       NumberAnimation { duration: Style.duration(180); easing.type: Easing.OutCubic }
+    }
+  }
+
+  // On a room or profile that an import brought in and that hasn't been
+  // confirmed here yet.
+  component ImportedMark: Text {
+    textFormat: Text.PlainText
+    width: parent ? parent.width : 0
+    elide: Text.ElideRight
+    text: "\u25cf Imported \u00b7 asks first"
+    color: Commons.Color.accent
+    font.family: Style.font.family
+    font.pixelSize: Style.font.caption
+    renderType: Text.NativeRendering
+  }
+
+  // The full list of what a room or profile starts, under its row. For
+  // one from an imported file (gated) it is also the question: nothing
+  // has run, and only "Run these commands" starts it.
+  component CommandReview: Column {
+    id: review
+    property bool gated: false
+    property string what: "room"
+    width: parent ? parent.width : 0
+    spacing: Style.space(6)
+
+    BodyText {
+      text: review.gated
+        ? "This " + review.what + " came from an imported file and hasn't run here yet. " +
+          "Nothing starts until you say so. Everything it would run, in full:"
+        : "Everything this " + review.what + " starts, in full:"
+      color: review.gated ? Commons.Color.foreground : Util.alpha(Commons.Color.foreground, 0.7)
+    }
+
+    BodyText {
+      visible: root.reviewState === "loading"
+      text: "Working out the commands\u2026"
+      color: Util.alpha(Commons.Color.foreground, 0.6)
+    }
+
+    Rectangle {
+      visible: root.reviewState === "ready"
+      width: parent.width
+      height: reviewList.implicitHeight + Style.space(12)
+      radius: Style.space(4)
+      color: Util.alpha(Commons.Color.foreground, 0.06)
+
+      BodyText {
+        id: reviewList
+        x: Style.space(6)
+        y: Style.space(6)
+        width: parent.width - Style.space(12)
+        // Never cut: a long word wraps wherever it has to.
+        wrapMode: Text.WrapAnywhere
+        text: root.reviewText
+      }
+    }
+
+    BodyText {
+      visible: root.reviewState === "failed" || root.reviewState === "toolong"
+      text: root.reviewProblem
+      color: Commons.Color.urgent
+    }
+
+    Flow {
+      width: parent.width
+      spacing: Style.space(6)
+
+      Button {
+        visible: review.gated
+        text: "Run these commands"
+        enabled: root.reviewState === "ready" && !root.profileBusy
+        onClicked: root.confirmReview()
+      }
+
+      Button {
+        text: review.gated ? "Cancel" : "Hide"
+        onClicked: root.closeReview()
+      }
     }
   }
 

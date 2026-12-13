@@ -27,9 +27,11 @@
 # preference; these copies make that recoverable. Only known keys are
 # imported, each checked for type.
 #
-# Import and restore replace saved data, so they first keep what is there
-# now in backups/before-import.json; if that copy can't be written, nothing
-# is imported. The last named cards are also kept aside
+# Import, restore and undo replace saved data, one at a time (a lock). The
+# copy Undo uses (backups/before-import.json) is committed and checked
+# before anything is replaced; if it can't be, nothing is. Rooms and
+# profiles from an imported file are marked, and the widget shows their
+# complete commands and asks before one first runs. The last named cards are also kept aside
 # (backups/before-reset.json) when a backup would replace them with a bar
 # that has none, as the fresh start after a reboot does.
 
@@ -133,7 +135,7 @@ clean_settings() {
       | if $t == "json" then
           (.value | if type == "string" then (try fromjson catch null) else . end) as $v
           | if ($v | type) == "array" or ($v | type) == "object" then
-              ($v | tojson) as $txt | if ($txt | length) <= 262144 then {key, value: $txt} else empty end
+              ($v | tojson) as $txt | if ($txt | length) <= 1048576 then {key, value: $txt} else empty end
             else empty end
         elif $t == "string" then
           if (.value | type) == "string" and (.value | length) <= 512 then . else empty end
@@ -143,103 +145,257 @@ clean_settings() {
 }
 
 # Merge a settings object (stdin) into the widget's entry in shell.json.
-# With "replace", known settings that the object doesn't hold are removed
-# too, so the entry ends up exactly as the object says (undo).
-# Prints how many settings were written.
+#   ""       a file from outside, or the widget's own save: known keys
+#            only, each checked for type and size
+#   restore  one of the widget's own backups: its known keys as they are
+#   replace  the copy Undo keeps: its known keys as they are, and known
+#            settings it doesn't hold are removed, so the entry ends up
+#            exactly as the copy says
+# The new shell.json is checked to hold just that before it takes the
+# place of the old one. Prints how many settings were written.
+# Always run as $(write_settings ...): its temporary files go when that
+# subshell ends, however it ends.
 write_settings() {
-  local tmp vals n replace=false target
-  [[ ${1:-} == replace ]] && replace=true
+  local n replace=false how=${1:-} target
+  # Not local: the trap runs when the subshell ends, after this returned.
+  ws_vals="" ws_tmp=""
+  trap 'rm -f -- ${ws_vals:+"$ws_vals"} ${ws_tmp:+"$ws_tmp"}' EXIT
+  trap 'exit 130' INT TERM HUP
+  [[ $how == replace ]] && replace=true
   [[ -n $(entry) ]] || { echo "Add HUD Workspaces to the bar first" >&2; return 1; }
   # A linked shell.json (dotfiles managers) keeps its link: the file behind
   # it is the one replaced.
   target=$cfg
   [[ -L $cfg ]] && target=$(readlink -f -- "$cfg")
   [[ -n $target ]] || return 1
-  vals=$(mktemp "${target%/*}/.hud-settings.XXXXXX") || return 1
-  tmp=$(mktemp "${target%/*}/.shell.json.XXXXXX") || { rm -f -- "$vals"; return 1; }
+  ws_vals=$(mktemp "${target%/*}/.hud-settings.XXXXXX") || return 1
+  ws_tmp=$(mktemp "${target%/*}/.shell.json.XXXXXX") || return 1
   # Nothing is written unless the input really was a settings object.
-  if ! clean_settings >"$vals" || ! jq -e 'type == "object"' "$vals" >/dev/null 2>&1; then
-    rm -f -- "$vals" "$tmp"
-    return 1
-  fi
-  n=$(jq 'length' "$vals")
-  if jq --slurpfile s "$vals" --arg id "$id" --argjson known "$known" --argjson replace "$replace" \
+  case $how in
+    replace|restore) settings_of >"$ws_vals" || return 1 ;;
+    *) clean_settings >"$ws_vals" || return 1 ;;
+  esac
+  jq -e 'type == "object"' "$ws_vals" >/dev/null 2>&1 || return 1
+  n=$(jq 'length' "$ws_vals") || return 1
+  jq --slurpfile s "$ws_vals" --arg id "$id" --argjson known "$known" --argjson replace "$replace" \
       '(.bar.layout[]?[]? | objects | select(.id == $id)) |=
-        ((if $replace then with_entries(select(.key as $k | $known | has($k) | not)) else . end) + $s[0])' "$cfg" >"$tmp" &&
-      [[ -s $tmp ]]; then
-    chmod --reference="$target" -- "$tmp" 2>/dev/null
-    if ! mv -f -- "$tmp" "$target"; then
-      rm -f -- "$tmp" "$vals"
-      return 1
-    fi
-  else
-    rm -f -- "$tmp" "$vals"
-    return 1
-  fi
-  rm -f -- "$vals"
+        ((if $replace then with_entries(select(.key as $k | $known | has($k) | not)) else . end) + $s[0])' "$cfg" >"$ws_tmp" &&
+    [[ -s $ws_tmp ]] || return 1
+  # Read back before it goes in: every setting is there as given, and for
+  # replace nothing else is.
+  jq -e --slurpfile s "$ws_vals" --arg id "$id" --argjson known "$known" --argjson replace "$replace" '
+      ([.bar.layout[]?[]? | objects | select(.id == $id)][0]) as $e
+      | ($e | type) == "object"
+        and all($s[0] | to_entries[]; $e[.key] == .value)
+        and (($replace | not) or (($e | with_entries(select(.key as $k | $known | has($k)))) == $s[0]))' \
+    "$ws_tmp" >/dev/null 2>&1 || return 1
+  chmod --reference="$target" -- "$ws_tmp" 2>/dev/null
+  mv -f -- "$ws_tmp" "$target" || return 1
   echo "$n"
 }
 
-# do_import <file> [replace]: nothing is written unless what is there now
-# was first kept for `undo`.
-do_import() {
-  local file=${1:?usage: ws-settings import <file>} how=${2:-} n e keep=$dir/before-import.json
-  jq -e 'type == "object"' "$file" >/dev/null 2>&1 ||
-    { echo "Not a HUD Workspaces settings file: $file" >&2; exit 1; }
-  e=$(entry) || true
-  [[ -n $e ]] || { echo "Add HUD Workspaces to the bar first; nothing was imported." >&2; exit 1; }
-  mkdir -p -- "$dir" && chmod 700 -- "$dir" 2>/dev/null
-  if ! settings_of <<<"$e" >"$keep.tmp" || ! jq -e 'type == "object"' "$keep.tmp" >/dev/null 2>&1; then
-    rm -f -- "${keep:?}.tmp"
-    log "import: couldn't keep a copy of the current settings, nothing imported"
-    echo "Couldn't keep a copy of your current settings; nothing was imported." >&2
-    exit 1
-  fi
-  if ! n=$(write_settings "$how" <"$file"); then
-    rm -f -- "${keep:?}.tmp"
-    log "import from $file failed, nothing changed"
-    echo "The settings couldn't be written; nothing was changed." >&2
-    exit 1
-  fi
-  local undo=""
-  if ! mv -f -- "$keep.tmp" "$keep"; then
-    rm -f -- "${keep:?}.tmp"
-    log "import: the copy for Undo couldn't be kept"
-    undo=" (Undo isn't available for this one.)"
-  fi
-  if [[ $how == replace ]]; then
-    log "put back $n settings from $file"
-    echo "Put back $n settings.$undo"
-  else
-    # Rooms and profiles from a file start programs when opened: name them.
-    local progs
-    progs=$(room_programs <"$file")
-    log "imported $n settings from $file${progs:+; its rooms start: $progs}"
-    echo "Imported $n settings.${progs:+ Its rooms start: $progs (hover Open to see each command).}$undo"
-  fi
+# ---- Import, restore, undo ---------------------------------------------------
+# The copy Undo uses is committed before any setting is replaced: written,
+# moved into place, then read back and checked. It says which change it
+# belongs to, so an older copy can never stand in for a newer change:
+#   {"hudUndo": 1, "for": "<sha256 of what was applied>", "at": <time>,
+#    "settings": {what was there before}}
+# If that can't be done, nothing is replaced. If replacing then fails or
+# the run is cut short, the copy that was there before is put back. Undo
+# puts back exactly what the copy holds (no key is filtered out) and the
+# result is checked against it before it is written.
+undo_file=$dir/before-import.json
+
+tmp_files=()   # this run's temporary files, removed when it ends
+imp_stage=""   # committed = undo copy in, settings not replaced yet; written
+imp_prev=""    # the undo copy that was there before this change
+imp_cur=""     # the settings this change started from
+
+# mktmp <template>: a temporary file (its path in $REPLY) that goes when
+# the run ends.
+mktmp() {
+  REPLY=$(mktemp "$1") || return 1
+  tmp_files+=("$REPLY")
 }
 
-# The programs the rooms and profiles of a settings object would start
-# (first word of each saved command), as "a, b, c".
-room_programs() {
-  jq -r '
-    def parsed(v): if (v | type) == "string" then (try (v | fromjson) catch null) else v end;
-    [ (parsed(.rooms) // [] | .[]?), (parsed(.profiles) // [] | .[]? | .rooms[]?) ]
-    | [ .[] | .apps[]? | (.argv[0]? // (.cmd? | strings | split(" ")[0])) | strings | split("/") | last
-        | select(test("^[A-Za-z0-9._+-]{1,40}$")) ]
-    | unique | .[0:12] | join(", ")' 2>/dev/null
+# Are the settings in the entry right now exactly those in <file>?
+same_as_now() {
+  local e
+  e=$(entry) || return 1
+  [[ -n $e ]] || return 1
+  settings_of <<<"$e" | jq -e --slurpfile s "$1" '. == $s[0]' >/dev/null 2>&1
+}
+
+# The settings an undo copy holds (the whole file, for a copy kept by
+# 1.21.0 or 1.21.1); fails if it can't be read as one.
+undo_settings() {
+  jq -ce 'if type != "object" then error
+      elif has("hudUndo") then (if .hudUndo == 1 and (.settings | type) == "object" then .settings else error end)
+      else . end' "$1" 2>/dev/null
+}
+
+on_exit() {
+  # Ended after the undo copy went in but with the settings still as they
+  # were: the copy that was there before counts again. (If the settings
+  # did change, the new copy is the right one and stays.)
+  if [[ $imp_stage == committed && -n $imp_cur ]] && same_as_now "$imp_cur"; then
+    if [[ -n $imp_prev ]]; then
+      [[ -f $imp_prev ]] && mv -f -- "$imp_prev" "$undo_file"
+    else
+      rm -f -- "${undo_file:?}"
+    fi
+  fi
+  (( ${#tmp_files[@]} )) && rm -f -- "${tmp_files[@]}"
+  return 0
+}
+trap on_exit EXIT
+trap 'exit 130' INT TERM HUP
+
+# One settings change at a time (import, restore, undo and the widget's
+# own save through `apply`).
+locked=0
+take_lock() {
+  (( locked )) && return 0
+  command -v flock >/dev/null 2>&1 || { echo "ws-settings needs flock (util-linux); nothing was changed." >&2; exit 1; }
+  mkdir -p -- "$dir" && chmod 700 -- "$dir" 2>/dev/null
+  { exec 8>>"$dir/.lock"; } 2>/dev/null || { echo "Couldn't take the settings lock in $dir; nothing was changed." >&2; exit 1; }
+  flock -w 10 8 || { echo "Another settings change is still running; nothing was changed. Try again." >&2; exit 1; }
+  locked=1
+  # Nothing else of ours is running now, so files of these names were
+  # left by a run that was killed outright. If that run got as far as its
+  # undo copy but not to the settings, the copy from before it is put back.
+  local t prev cfgdir
+  prev=$(ls -1t -- "$dir"/.undo-prev.?????? 2>/dev/null | head -n 1)
+  if [[ -n $prev && -f $prev && -f $undo_file ]] && t=$(mktemp "$dir/.check.XXXXXX"); then
+    undo_settings "$undo_file" >"$t" && same_as_now "$t" && mv -f -- "$prev" "$undo_file"
+    rm -f -- "${t:?}"
+  fi
+  rm -f -- "$dir"/.import.?????? "$dir"/.current.?????? "$dir"/.undo-new.?????? "$dir"/.undo-prev.?????? \
+    "$dir"/.undo.?????? "$dir"/.check.??????
+  cfgdir=$cfg
+  [[ -L $cfg ]] && cfgdir=$(readlink -f -- "$cfg")
+  [[ -n $cfgdir ]] && rm -f -- "${cfgdir%/*}"/.hud-settings.?????? "${cfgdir%/*}"/.shell.json.??????
+  return 0
+}
+
+# What comes in from a file someone else may have written:
+# - Rooms and profiles are commands: every one is marked, whatever the
+#   file says about itself, and the widget shows the complete commands and
+#   asks before a marked one is first opened. A list kept as text is read
+#   here and written back as this reading of it, so the widget never sees
+#   a form of it that was not marked; one that can't be read as a list is
+#   left out.
+# - The icon folder is a path the widget creates and opens: only a plain
+#   absolute path (or ~/...) is taken.
+mark_imported() {
+  jq -c '
+    def listed(v): if (v | type) == "string" then (try (v | fromjson) catch null) else v end
+      | if type == "array" then map(select(type == "object")) else null end;
+    def marked: .imported = true;
+    (if has("rooms") then
+       (listed(.rooms)) as $r | if $r == null then del(.rooms) else .rooms = ($r | map(marked)) end
+     else . end)
+    | (if has("profiles") then
+         (listed(.profiles)) as $p
+         | if $p == null then del(.profiles)
+           else .profiles = ($p | map(marked
+             | if (.rooms | type) == "array" then .rooms |= map(if type == "object" then marked else . end) else . end))
+           end
+       else . end)
+    | (if has("iconDir") and ((.iconDir | type) != "string"
+          or (.iconDir | test("^(/|~/)") | not)
+          or (.iconDir | explode | any(. < 32 or . == 127))
+          or (.iconDir | test("(^|/)\\.\\.(/|$)")))
+       then del(.iconDir) else . end)'
+}
+
+# do_import <file> [replace|restore]: "" = a file from outside (import),
+# restore = one of the widget's own backups, replace = undo.
+do_import() {
+  local file=${1:?usage: ws-settings import <file>} how=${2:-} n e tag src cur new held
+  imp_fail() { log "import: $1"; echo "$2" >&2; exit 1; }
+  jq -e 'type == "object"' "$file" >/dev/null 2>&1 ||
+    { echo "Not a HUD Workspaces settings file: $file" >&2; exit 1; }
+  [[ -n $(entry) ]] || { echo "Add HUD Workspaces to the bar first; nothing was imported." >&2; exit 1; }
+  take_lock
+  e=$(entry) || true
+  [[ -n $e ]] || { echo "Add HUD Workspaces to the bar first; nothing was imported." >&2; exit 1; }
+
+  # Exactly what will be applied.
+  mktmp "$dir/.import.XXXXXX" || imp_fail "no temporary file" "Couldn't prepare this; nothing was changed."
+  src=$REPLY
+  if [[ -z $how ]]; then mark_imported <"$file" | clean_settings >"$src"; else settings_of <"$file" >"$src"; fi
+  [[ -s $src ]] && jq -e 'type == "object"' "$src" >/dev/null 2>&1 ||
+    imp_fail "the file couldn't be read" "The file couldn't be read; nothing was changed."
+  if [[ -z $how && $(jq 'length' "$src") == 0 ]]; then
+    imp_fail "nothing in $file is a setting" "Nothing in that file is a HUD Workspaces setting; nothing was changed."
+  fi
+  tag=$(sha256sum <"$src") && tag=${tag%% *} && [[ -n $tag ]] ||
+    imp_fail "no checksum" "Couldn't prepare this; nothing was changed."
+
+  # What is there now, as the copy for Undo.
+  mktmp "$dir/.current.XXXXXX" || imp_fail "no temporary file" "Couldn't keep a copy of your current settings; nothing was changed."
+  cur=$REPLY
+  mktmp "$dir/.undo-new.XXXXXX" || imp_fail "no temporary file" "Couldn't keep a copy of your current settings; nothing was changed."
+  new=$REPLY
+  settings_of <<<"$e" >"$cur" && jq -e 'type == "object"' "$cur" >/dev/null 2>&1 &&
+    jq -cn --arg id "$tag" --argjson at "$(date +%s)" --slurpfile s "$cur" \
+      '{hudUndo: 1, for: $id, at: $at, settings: $s[0]}' >"$new" ||
+    imp_fail "couldn't keep a copy of the current settings, nothing changed" "Couldn't keep a copy of your current settings; nothing was changed."
+  if [[ -e $undo_file || -L $undo_file ]]; then
+    mktmp "$dir/.undo-prev.XXXXXX" && cp -pf -- "$undo_file" "$REPLY" && cmp -s -- "$undo_file" "$REPLY" ||
+      imp_fail "couldn't set the earlier undo copy aside, nothing changed" "Couldn't keep a copy of your current settings; nothing was changed."
+    imp_prev=$REPLY
+  fi
+  # Commit it, then read it back: it must be this change's copy and hold
+  # exactly what is there now. Only then is anything replaced.
+  imp_cur=$cur
+  mv -f -- "$new" "$undo_file" ||
+    imp_fail "the undo copy couldn't be committed, nothing changed" "Couldn't keep a copy of your current settings; nothing was changed."
+  imp_stage=committed
+  jq -e --arg id "$tag" --slurpfile s "$cur" '.hudUndo == 1 and .for == $id and .settings == $s[0]' "$undo_file" >/dev/null 2>&1 ||
+    imp_fail "the undo copy didn't read back right, nothing changed" "Couldn't keep a copy of your current settings; nothing was changed."
+  # The shell can save on its own at any time: what is about to be
+  # replaced must still be what the copy holds.
+  same_as_now "$cur" ||
+    imp_fail "the settings changed meanwhile, nothing changed" "Your settings changed while this was running; nothing was changed. Try again."
+
+  n=$(write_settings "$how" <"$src") ||
+    imp_fail "from $file failed, nothing changed" "The settings couldn't be written; nothing was changed."
+  imp_stage=written
+  case $how in
+    replace)
+      log "put back $n settings from $file"
+      echo "Put back $n settings." ;;
+    restore)
+      log "restored $n settings from $file"
+      echo "Restored $n settings from the backup. Undo puts back what you had." ;;
+    *)
+      held=$(jq -r 'def n(v): (if (v | type) == "string" then (try (v | fromjson) catch []) else v end) | if type == "array" then length else 0 end;
+        n(.rooms) + n(.profiles)' "$src" 2>/dev/null) || held=0
+      log "imported $n settings from $file (undo copy ${tag:0:12})"
+      echo "Imported $n settings.$( (( ${held:-0} > 0 )) && echo " Its rooms and profiles show every command and ask before they first run.") Undo puts back what you had." ;;
+  esac
 }
 
 do_undo() {
-  [[ -f $dir/before-import.json ]] || { echo "Nothing to undo." >&2; exit 1; }
-  # A copy, because the import keeps the current settings under that name.
   local from
-  from=$(mktemp "$dir/.undo.XXXXXX") || exit 1
-  cp -f -- "$dir/before-import.json" "$from" || { rm -f -- "${from:?}"; exit 1; }
-  ( do_import "$from" replace )
-  local rc=$?
-  rm -f -- "${from:?}"
-  exit $rc
+  [[ -f $undo_file ]] || { echo "Nothing to undo." >&2; exit 1; }
+  take_lock
+  # A file of its own, because the undo keeps the current settings under
+  # that name in turn.
+  mktmp "$dir/.undo.XXXXXX" || exit 1
+  from=$REPLY
+  if ! undo_settings "$undo_file" >"$from" || [[ ! -s $from ]]; then
+    log "undo: the copy can't be read, nothing changed"
+    echo "The copy for Undo can't be read; nothing was changed." >&2
+    exit 1
+  fi
+  if same_as_now "$from"; then
+    echo "Nothing to undo: your settings are already what the copy holds." >&2
+    exit 1
+  fi
+  do_import "$from" replace
 }
 
 do_apply() {
@@ -253,6 +409,7 @@ do_apply() {
   # What the widget itself may write: the settings worth keeping, plus the
   # two it keeps for itself (never exported, imported or restored).
   allow=$(jq -c '. + {"lastBoot": "string", "fitReserve": "number"}' <<<"$known")
+  take_lock
   n=$(write_settings <<<"$obj") || exit 1
   # Asked to save something, saved nothing: that is not a save.
   if [[ $n == 0 && $obj != "{}" ]]; then
@@ -293,7 +450,13 @@ do_status() {
   fi
   # Undo is offered for a day after an import or restore.
   local undo=false
-  [[ -n $(find "$dir/before-import.json" -mmin -1440 2>/dev/null) ]] && undo=true
+  local t
+  # ... while the copy can be read and holds something else than what is
+  # there now.
+  if [[ -n $(find "$undo_file" -mmin -1440 2>/dev/null) ]] && t=$(mktemp); then
+    undo_settings "$undo_file" >"$t" && ! same_as_now "$t" && undo=true
+    rm -f -- "${t:?}"
+  fi
   jq -cn --argjson entry $has --argjson reset $reset --arg backup "$b" --argjson undo $undo \
     '{entry: $entry, looksReset: $reset, backup: $backup, undo: $undo}'
 }
@@ -305,7 +468,7 @@ case $mode in
   restore)
     f=$(latest_rich)
     [[ -n $f ]] || { echo "No backup with cards or rooms in $dir" >&2; exit 1; }
-    do_import "$f" ;;
+    do_import "$f" restore ;;
   undo) do_undo ;;
   status) do_status ;;
   apply) do_apply ;;

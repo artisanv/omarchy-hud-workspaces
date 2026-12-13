@@ -52,6 +52,22 @@ eq "closed (kept) 1-5 stays in place" "$(order '{"order":"[3,1,2,4,5]","kept":"[
 eq "junk in order ignored"           "$(order '{"order":"[\"x\",0,11,2.5,2,2]"}' '[]')" "2 1 3 4 5"
 eq "broken JSON order"               "$(order '{"order":"[1,"}' '[]')" "1 2 3 4 5"
 
+echo "ws-room preview"
+mkdir -p "$tmp/pbin"; printf '#!/bin/sh\n' >"$tmp/pbin/myapp"; chmod +x "$tmp/pbin/myapp"
+long=$(printf 'x%.0s' {1..600})
+pv=$(jq -cn --arg long "$long" '[{name:"A",apps:([{argv:["myapp","--title=a b",$long],cwd:"/"},{argv:["no-such-program-hud"]},{cmd:"myapp \"two words\""}] + [range(0;40) | {argv:["myapp",tostring]}])},{apps:[]}]' |
+  PATH=$tmp/pbin:$PATH XDG_STATE_HOME=$tmp/state HOME=$tmp/home "$src/ws-room" preview -)
+eq "preview: one entry per room" "$(jq -r 'length' <<<"$pv")" 2
+eq "preview: as many apps as a launch starts, no more" "$(jq -r '.[0].apps | length' <<<"$pv")" 30
+eq "preview: a long command is whole" "$(jq -r '.[0].apps[0].run | length' <<<"$pv")" $(( 5 + 1 + 13 + 1 + 600 ))
+eq "preview: words are quoted where needed" "$(jq -r '.[0].apps[0].run[0:19]' <<<"$pv")" "myapp '--title=a b'"
+eq "preview: the folder it starts in" "$(jq -r '.[0].apps[0].cwd' <<<"$pv")" /
+eq "preview: a skipped app shows what was saved" "$(jq -r '.[0].apps[1] | "\(.run)|\(.saved)"' <<<"$pv")" "|no-such-program-hud"
+eq "preview: an old shell-string room is split, not run" "$(jq -r '.[0].apps[2].run' <<<"$pv")" "myapp 'two words'"
+# The same words a launch would use (check prints launch's own argv).
+ck=$(jq -cn '[{argv:["myapp","--title=a b"]}]' | PATH=$tmp/pbin:$PATH XDG_STATE_HOME=$tmp/state HOME=$tmp/home "$src/ws-room" check -)
+eq "preview: same words as the launch" "$(eval "printf '%s|' $ck")" "$(eval "printf '%s|' $(jq -r '.[0].apps[0].run' <<<"$pv" | cut -d' ' -f1-3 | sed "s/ x*\$//")")"
+
 echo "ws-room check"
 check() { "$src/ws-room" check "$1"; }
 eq "argv kept, quoted"        "$(check '[{"argv":["gnome-terminal","--working-directory=/tmp/a b"]}]')" 'gnome-terminal --working-directory=/tmp/a\ b'
@@ -96,6 +112,8 @@ cp -r "$cfg/hypr" "$tmp/orig"
 #                      with an error before its end
 #   no-rerun           reloads are acknowledged without running the config
 #   slow               a reload takes two seconds (to interrupt a run)
+#   meddle             the first reload is refused, and meanwhile another
+#                      program has edited input.lua and bindings.lua
 cat >"$tmp/sbin/hyprctl" <<'STUB'
 #!/usr/bin/env bash
 hypr=$HUD_STUB_CFG/hypr
@@ -109,6 +127,9 @@ case $1 in
       reload-fails-once) [[ -e $HUD_STUB_CFG/.reloaded ]] || { : >"$HUD_STUB_CFG/.reloaded"; echo "refused"; exit 1; } ;;
       lock) [[ -e $HUD_STUB_CFG/.reloaded ]] || { : >"$HUD_STUB_CFG/.reloaded"; chmod 555 "$hypr"; exit 1; } ;;
       slow) sleep 2 ;;
+      meddle) [[ -e $HUD_STUB_CFG/.reloaded ]] || { : >"$HUD_STUB_CFG/.reloaded"
+                echo '-- outside edit during setup' >>"$hypr/input.lua"; echo '-- outside edit during setup' >>"$hypr/bindings.lua"
+                echo refused; exit 1; } ;;
     esac
     # A real reload runs the config again, so the file counts as run again.
     [[ $mode == no-rerun ]] || rm -f "$HUD_STUB_CFG/.forgot"
@@ -137,6 +158,8 @@ case $1 in
     view=$hypr
     [[ $mode == stale ]] && view=$HUD_STUB_REF
     out='[]'
+    # An old README snippet in bindings.lua binds the card keys by itself.
+    grep -q '"Switch to card " .. n' "$view/bindings.lua" 2>/dev/null && out='[{"description":"Switch to card 1"}]'
     if grep -qF 'managed by ws-setup' "$view/hyprland.lua" 2>/dev/null && [[ -f $view/hud_workspaces.lua ]]; then
       out='[{"description":"Switch to card 1"}]'
       grep -q 'drop window on a card' "$view/hud_workspaces.lua" &&
@@ -180,12 +203,18 @@ diff -q "$tmp/orig/hyprland.lua" "$cfg/hypr/hyprland.lua" >/dev/null && ok "remo
 diff -q "$tmp/orig/input.lua" "$cfg/hypr/input.lua" >/dev/null && ok "remove: input.lua as before" || bad "remove: input.lua as before" "$(diff "$tmp/orig/input.lua" "$cfg/hypr/input.lua")"
 [[ -e $cfg/hypr/hud_workspaces.lua || -e $cfg/omarchy/hooks/post-update.d/hud-workspaces.hook ]] &&
   bad "remove: files gone" || ok "remove: files gone"
-# Legacy README snippet is migrated.
+# The block an earlier README asked people to paste, exactly as published,
+# is taken out; the lines around it stay.
 cat >>"$cfg/hypr/bindings.lua" <<'EOF'
--- HUD Workspaces: Super+<number> follows the bar order (the n-th card), not the
 local hud_ws_step = os.getenv("HOME") .. "/.config/omarchy/plugins/swordfish.workspaces/ws-step"
 for n = 1, 10 do
-  o.bind("SUPER + x", "y", hud_ws_step .. " slot " .. n)
+  local key = "code:" .. tostring(n + 9)
+  hl.unbind("SUPER + " .. key)
+  hl.unbind("SUPER + SHIFT + " .. key)
+  hl.unbind("SUPER + SHIFT + ALT + " .. key)
+  o.bind("SUPER + " .. key, "Switch to card " .. n, hud_ws_step .. " slot " .. n)
+  o.bind("SUPER + SHIFT + " .. key, "Move window to card " .. n, hud_ws_step .. " move " .. n)
+  o.bind("SUPER + SHIFT + ALT + " .. key, "Move window silently to card " .. n, hud_ws_step .. " move-silent " .. n)
 end
 EOF
 eq "legacy detected"              "$(st .legacy)" true
@@ -250,7 +279,7 @@ mark
 msg=$(HUD_STUB_MODE=lock setup drop off --quiet 2>&1); rc=$?
 chmod 755 "$cfg/hypr"
 eq "drop: failed restore is not called restored" "$rc" 4
-[[ $msg == *"could NOT"*"your copy: $bk/hud_workspaces.lua."* ]] && ok "drop: failed restore names the file and its copy" || bad "drop: failed restore names the file and its copy" "$msg"
+[[ $msg == *"need a look"*"your copy: $bk/hud_workspaces.lua."* ]] && ok "drop: failed restore names the file and its copy" || bad "drop: failed restore names the file and its copy" "$msg"
 eq "drop: option not committed after a failed restore" "$(jq -r .drop "$cfg/omarchy/hud-workspaces/setup.json")" true
 copy=$(ls -1t "$bk"/hud_workspaces.lua.* | head -1)
 cp "$copy" "$cfg/hypr/hud_workspaces.lua"
@@ -321,20 +350,146 @@ eq "install switches it off again" "$?/$(st .stockSwipe)/$(st .ok)" 0/false/true
 sed -i '$d' "$cfg/hypr/input.lua"
 # Hand-pasted lines that can't be taken out stop the install, with a reason.
 cp "$cfg/hypr/bindings.lua" "$tmp/bindings-good.lua"
-cat >>"$cfg/hypr/bindings.lua" <<'EOF'
--- HUD Workspaces: Super+<number> follows the bar order (the n-th card), not the
+# The published block with a line of the user's own inside it is theirs:
+# nothing of it is removed, and the install stops with the reason.
+{ echo 'before_it()'; sed 's/^  hl.unbind("SUPER + " .. key)$/&\n  my_own_line_inside()/' <<'EOF'
 local hud_ws_step = os.getenv("HOME") .. "/.config/omarchy/plugins/swordfish.workspaces/ws-step"
 for n = 1, 10 do
-  o.bind("SUPER + x", "y", hud_ws_step .. " slot " .. n)
-end -- edited by hand
-my_own_bind_after()
-function mine()
+  local key = "code:" .. tostring(n + 9)
+  hl.unbind("SUPER + " .. key)
+  hl.unbind("SUPER + SHIFT + " .. key)
+  hl.unbind("SUPER + SHIFT + ALT + " .. key)
+  o.bind("SUPER + " .. key, "Switch to card " .. n, hud_ws_step .. " slot " .. n)
+  o.bind("SUPER + SHIFT + " .. key, "Move window to card " .. n, hud_ws_step .. " move " .. n)
+  o.bind("SUPER + SHIFT + ALT + " .. key, "Move window silently to card " .. n, hud_ws_step .. " move-silent " .. n)
 end
 EOF
+echo 'after_it()'; } >>"$cfg/hypr/bindings.lua"
 mark
 msg=$(setup install --quiet 2>&1); rc=$?
-[[ $rc == 1 && $msg == *"by hand"*"restored and checked"* ]] && unchanged && ok "an edited old snippet stops the install, nothing lost" || bad "an edited old snippet stops the install, nothing lost" "$rc $msg"
+[[ $rc == 1 && $msg == *"changed since"*"left alone"*"restored and checked"* ]] && unchanged && ok "a changed old snippet stops the install, nothing of it removed" || bad "a changed old snippet stops the install, nothing of it removed" "$rc $msg"
+# Remove is never blocked by it, and still doesn't touch it.
+setup install --quiet 2>/dev/null
+cp "$tmp/bindings-good.lua" "$cfg/hypr/bindings.lua"; setup install --quiet
+{ echo 'before_it()'; sed 's/^  hl.unbind("SUPER + " .. key)$/&\n  my_own_line_inside()/' <<'EOF'
+local hud_ws_step = os.getenv("HOME") .. "/.config/omarchy/plugins/swordfish.workspaces/ws-step"
+for n = 1, 10 do
+  local key = "code:" .. tostring(n + 9)
+  hl.unbind("SUPER + " .. key)
+  hl.unbind("SUPER + SHIFT + " .. key)
+  hl.unbind("SUPER + SHIFT + ALT + " .. key)
+  o.bind("SUPER + " .. key, "Switch to card " .. n, hud_ws_step .. " slot " .. n)
+  o.bind("SUPER + SHIFT + " .. key, "Move window to card " .. n, hud_ws_step .. " move " .. n)
+  o.bind("SUPER + SHIFT + ALT + " .. key, "Move window silently to card " .. n, hud_ws_step .. " move-silent " .. n)
+end
+EOF
+echo 'after_it()'; } >>"$cfg/hypr/bindings.lua"
+cp "$cfg/hypr/bindings.lua" "$tmp/bindings-edited.lua"
+msg=$(setup remove 2>&1); rc=$?
+[[ $rc == 0 && $msg == *"Left alone"* && $msg == *"stays bound by the lines left in"* ]] && cmp -s "$tmp/bindings-edited.lua" "$cfg/hypr/bindings.lua" && [[ ! -e $cfg/hypr/hud_workspaces.lua ]] && ok "remove: a changed old snippet is left alone, and said so" || bad "remove: a changed old snippet is left alone, and said so" "$rc $msg"
 cp "$tmp/bindings-good.lua" "$cfg/hypr/bindings.lua"
+# The swipe and drop blocks in input.lua: exact ones go, your own use of
+# ws_step keeps the line it needs.
+cp "$cfg/hypr/input.lua" "$tmp/input-clean.lua"
+cat >>"$cfg/hypr/input.lua" <<'EOF'
+local ws_step = os.getenv("HOME") .. "/.config/omarchy/plugins/swordfish.workspaces/ws-step"
+hl.gesture({ fingers = 3, direction = "left", action = function() hl.exec_cmd(ws_step .. " swipe left") end })
+hl.gesture({ fingers = 3, direction = "right", action = function() hl.exec_cmd(ws_step .. " swipe right") end })
+my_own_input_line()
+EOF
+setup install --quiet
+eq "published swipe block removed" "$?/$(grep -c 'swipe left' "$cfg/hypr/input.lua")/$(grep -c 'local ws_step' "$cfg/hypr/input.lua")/$(grep -c 'my_own_input_line' "$cfg/hypr/input.lua")" 0/0/0/1
+cat >>"$cfg/hypr/input.lua" <<'EOF'
+local ws_step = os.getenv("HOME") .. "/.config/omarchy/plugins/swordfish.workspaces/ws-step"
+hl.gesture({ fingers = 3, direction = "left", action = function() hl.exec_cmd(ws_step .. " swipe left") end })
+hl.gesture({ fingers = 3, direction = "right", action = function() hl.exec_cmd(ws_step .. " swipe right") end })
+o.bind("SUPER + ALT + RIGHT", "Next card", ws_step .. " next")
+EOF
+setup install --quiet
+eq "swipe block removed, the line your own bind needs kept" "$?/$(grep -c 'swipe left' "$cfg/hypr/input.lua")/$(grep -c 'local ws_step' "$cfg/hypr/input.lua")/$(grep -c 'Next card' "$cfg/hypr/input.lua")" 0/0/1/1
+setup remove --quiet; cp "$tmp/orig/input.lua" "$cfg/hypr/input.lua"; setup install --quiet
+
+echo "ws-setup: only what it wrote itself"
+# A stock swipe line someone commented out by hand is not ws-setup's: it
+# gets no markers, and remove does not switch it back on.
+setup remove --quiet
+cp "$cfg/hypr/input.lua" "$tmp/input-aside.lua"
+sed -i 's/^hl.gesture({ fingers = 3, direction = "horizontal", action = "workspace" })$/-- &/' "$cfg/hypr/input.lua"
+grep -q '^-- hl.gesture({ fingers = 3, direction = "horizontal"' "$cfg/hypr/input.lua" && ok "test file has the swipe commented by hand" || bad "test file has the swipe commented by hand"
+cp "$cfg/hypr/input.lua" "$tmp/input-hand.lua"
+setup install --quiet; rc=$?
+cmp -s "$tmp/input-hand.lua" "$cfg/hypr/input.lua" && eq "a hand-commented swipe line is not adopted" "$rc" 0 || bad "a hand-commented swipe line is not adopted" "$rc"
+msg=$(setup remove 2>&1); rc=$?
+cmp -s "$tmp/input-hand.lua" "$cfg/hypr/input.lua" && [[ $rc == 0 && $msg == *"not by ws-setup"* ]] && ok "remove leaves it commented, and says so" || bad "remove leaves it commented, and says so" "$rc $msg"
+cp "$tmp/input-aside.lua" "$cfg/hypr/input.lua"
+# A file of the user's that only looks like one of ws-setup's temporary
+# files is not deleted on the way back.
+setup install --quiet
+echo mine >"$cfg/hypr/input.lua.hud.backup"; echo mine >"$cfg/hypr/input.lua.hud.abcdef"
+mark
+HUD_STUB_MODE=reload-fails setup remove --quiet 2>/dev/null
+[[ -f $cfg/hypr/input.lua.hud.backup && -f $cfg/hypr/input.lua.hud.abcdef ]] && ok "rollback deletes only its own temporary files" || bad "rollback deletes only its own temporary files"
+rm -f "$cfg/hypr/input.lua.hud.backup" "$cfg/hypr/input.lua.hud.abcdef"
+# The hook: one that was edited is neither replaced nor deleted.
+hookf=$cfg/omarchy/hooks/post-update.d/hud-workspaces.hook
+setup install --quiet --auto-reapply
+echo '# my own line' >>"$hookf"; cp "$hookf" "$tmp/hook-edited"
+msg=$(setup install 2>&1); rc=$?
+cmp -s "$tmp/hook-edited" "$hookf" && [[ $rc == 0 && $msg == *"was edited"* ]] && ok "an edited hook is not replaced" || bad "an edited hook is not replaced" "$rc $msg"
+msg=$(setup remove 2>&1); rc=$?
+cmp -s "$tmp/hook-edited" "$hookf" && [[ $rc == 0 && $msg == *"left in place"* ]] && ok "an edited hook is not deleted" || bad "an edited hook is not deleted" "$rc $msg"
+rm -f "$hookf"
+setup install --quiet
+
+echo "ws-setup: what something else changed meanwhile is never written over"
+# A file that is swapped for a link during the run is not this run's any
+# more: nothing is written through the link, on the way in or back.
+cat >"$tmp/awkbin-link" <<'STUB'
+#!/usr/bin/env bash
+for a; do last=$a; done
+case $last in */hypr/hyprland.lua)
+  if [[ ! -L $last ]]; then cp "$last" "$HUD_ELSEWHERE"; echo '-- kept elsewhere' >>"$HUD_ELSEWHERE"; cat "$last" >"$last.read"; ln -sf "$HUD_ELSEWHERE" "$last"; exec /usr/bin/awk "${@:1:$#-1}" "$last.read"; fi ;;
+esac
+exec /usr/bin/awk "$@"
+STUB
+mkdir -p "$tmp/awkbin2"; cp "$tmp/awkbin-link" "$tmp/awkbin2/awk"; chmod +x "$tmp/awkbin2/awk"
+mark
+msg=$(XDG_CONFIG_HOME=$cfg XDG_RUNTIME_DIR=$tmp/run HOME=$tmp/home HUD_STUB_CFG=$cfg HUD_STUB_REF=$tmp/ref HUD_ELSEWHERE=$tmp/elsewhere.lua PATH=$tmp/awkbin2:$tmp/sbin:$PATH "$src/ws-setup" remove --quiet 2>&1); rc=$?
+eq "a file swapped for a link stops the run" "$rc" 4
+grep -q 'kept elsewhere' "$tmp/elsewhere.lua" && grep -qF 'managed by ws-setup' "$tmp/elsewhere.lua" && ok "nothing is written through the new link" || bad "nothing is written through the new link" "$msg"
+[[ $msg == *"different file than when the run began"* ]] && ok "it says the file is a different one now" || bad "it says the file is a different one now" "$msg"
+rm -f "$cfg/hypr/hyprland.lua" "$cfg/hypr/hyprland.lua.read"; cp "$tmp/ref/hyprland.lua" "$cfg/hypr/hyprland.lua"
+# Another program edits a file between the snapshot and the edit (a
+# stand-in awk appends a line to the file it is about to read).
+mkdir -p "$tmp/awkbin"
+cat >"$tmp/awkbin/awk" <<'STUB'
+#!/usr/bin/env bash
+for a; do last=$a; done
+case $last in */hypr/hyprland.lua) echo '-- edited by another program meanwhile' >>"$last" ;; esac
+exec /usr/bin/awk "$@"
+STUB
+chmod +x "$tmp/awkbin/awk"
+mark
+msg=$(XDG_CONFIG_HOME=$cfg XDG_RUNTIME_DIR=$tmp/run HOME=$tmp/home HUD_STUB_CFG=$cfg HUD_STUB_REF=$tmp/ref PATH=$tmp/awkbin:$tmp/sbin:$PATH "$src/ws-setup" remove --quiet 2>&1); rc=$?
+eq "an edit from outside before the write stops the run" "$rc" 4
+[[ $msg == *"changed by something else"* ]] && ok "it says which file was changed by something else" || bad "it says which file was changed by something else" "$msg"
+grep -q 'edited by another program meanwhile' "$cfg/hypr/hyprland.lua" && grep -qF 'managed by ws-setup' "$cfg/hypr/hyprland.lua" &&
+  ok "the outside edit is kept, the file not written over" || bad "the outside edit is kept, the file not written over"
+cmp -s "$tmp/ref/input.lua" "$cfg/hypr/input.lua" && [[ -f $cfg/hypr/hud_workspaces.lua ]] && ok "everything else is back as it was" || bad "everything else is back as it was"
+sed -i '/edited by another program meanwhile/d' "$cfg/hypr/hyprland.lua"
+# Another program edits files after ws-setup wrote them, and the run then
+# fails: the way back must not write over those edits either.
+mark
+msg=$(HUD_STUB_MODE=meddle setup remove --quiet 2>&1); rc=$?
+eq "rollback with outside edits is not called restored" "$rc" 4
+grep -q 'outside edit during setup' "$cfg/hypr/input.lua" && grep -q 'outside edit during setup' "$cfg/hypr/bindings.lua" &&
+  ok "rollback keeps what something else wrote" || bad "rollback keeps what something else wrote"
+[[ $msg == *"input.lua (changed by something else"* && $msg == *"bindings.lua (changed by something else"* && $msg == *"your copy from before"* ]] &&
+  ok "rollback names those files and their copies" || bad "rollback names those files and their copies" "$msg"
+cmp -s "$tmp/ref/hyprland.lua" "$cfg/hypr/hyprland.lua" && cmp -s "$tmp/ref/hud_workspaces.lua" "$cfg/hypr/hud_workspaces.lua" &&
+  ok "rollback still puts back what only ws-setup changed" || bad "rollback still puts back what only ws-setup changed"
+cp "$tmp/ref/input.lua" "$cfg/hypr/input.lua"; cp "$tmp/ref/bindings.lua" "$cfg/hypr/bindings.lua"
+setup install --quiet
 # Your own binds that call ws-step (the README's example) are not a snippet.
 cat >>"$cfg/hypr/bindings.lua" <<'EOF'
 local ws_step = os.getenv("HOME") .. "/.config/omarchy/plugins/swordfish.workspaces/ws-step"
@@ -488,7 +643,17 @@ eq "import: other keys kept"        "$(jq -r '.order' <<<"$e")" "[1,2]"
 # An import names the programs its rooms would start.
 echo '{"rooms":[{"name":"R","apps":[{"class":"x","argv":["bash","-c","echo hi"]},{"class":"foot","argv":["/usr/bin/foot"]}]}],"profiles":[{"name":"Q","rooms":[{"name":"r","apps":[{"argv":["firefox"]}]}]}]}' >"$tmp/imp2.json"
 out=$(ws_settings import "$tmp/imp2.json")
-[[ $out == *"Its rooms start: bash, firefox, foot "* ]] && ok "import: names the programs its rooms start" || bad "import: names the programs its rooms start" "$out"
+[[ $out == *"show every command and ask before they first run"* ]] && ok "import: says its rooms ask first" || bad "import: says its rooms ask first" "$out"
+# Every room and profile from a file is marked, whatever the file claims.
+echo '{"rooms":"[{\"name\":\"S\",\"imported\":false,\"apps\":[{\"argv\":[\"foot\"]}]},7]","profiles":[{"name":"Q","imported":false,"rooms":[{"name":"r","imported":false,"apps":[]}]}]}' >"$tmp/imp3.json"
+ws_settings import "$tmp/imp3.json" >/dev/null
+e=$(jq -c '.bar.layout.left[0]' "$scfg/omarchy/shell.json")
+eq "import: every room is marked imported" "$(jq -r '.rooms | fromjson | map(.imported) | @json' <<<"$e")" '[true]'
+eq "import: profiles and their rooms are marked" "$(jq -r '.profiles | fromjson | [.[0].imported, .[0].rooms[0].imported] | @json' <<<"$e")" '[true,true]'
+echo '{"rooms":"not a list","profiles":{"a":1},"overflow":"shrink"}' >"$tmp/imp4.json"
+ws_settings import "$tmp/imp4.json" >/dev/null
+eq "import: rooms that can't be read as a list are left out" "$(jq -r '.bar.layout.left[0].rooms | fromjson | map(.name) | @json' "$scfg/omarchy/shell.json")" '["S"]'
+ws_settings import "$tmp/imp2.json" >/dev/null
 # A cut-off or invalid line from the widget is not a save.
 cp "$scfg/omarchy/shell.json" "$tmp/shell-before.json"
 echo '{"transition":"fa' | ws_settings apply 2>/dev/null
@@ -523,19 +688,98 @@ eq "backup: files private"          "$(stat -c %a "$scfg/omarchy/hud-workspaces/
 entry_now() { jq -cS '.bar.layout.left[0]' "$scfg/omarchy/shell.json"; }
 before=$(entry_now)
 echo '{"labels":{"1":{"name":"Imported"}},"activeStyle":"outline"}' >"$tmp/imp2.json"
-eq "import: says how many"          "$(ws_settings import "$tmp/imp2.json")" "Imported 2 settings."
+eq "import: says how many"          "$(ws_settings import "$tmp/imp2.json")" "Imported 2 settings. Undo puts back what you had."
 eq "import: status offers undo"     "$(ws_settings status | jq -r .undo)" true
+# The copy for Undo says which change it belongs to, and holds what was there.
+ufile=$scfg/omarchy/hud-workspaces/backups/before-import.json
+eq "undo copy: belongs to this import (checksum of what was applied)" "$(jq -r '.for' "$ufile")" "$(jq -c '.labels |= tojson' "$tmp/imp2.json" | sha256sum | cut -d' ' -f1)"
+eq "undo copy: holds what was there before" "$(jq -cS '.settings' "$ufile")" "$(jq -cS 'del(.id, .lastBoot, .fitReserve)' <<<"$before")"
 eq "undo: says how many"            "$(ws_settings undo | grep -c '^Put back [0-9]* settings\.$')" 1
 eq "undo: entry exactly as before"  "$(entry_now)" "$before"
 ws_settings undo >/dev/null
 eq "undo twice: the import again"   "$(jq -r '.bar.layout.left[0].activeStyle' "$scfg/omarchy/shell.json")" outline
 ws_settings undo >/dev/null
-# No copy of the current settings, no import.
-mkdir "$scfg/omarchy/hud-workspaces/backups/before-import.json.tmp"
+# The copy for Undo can't be committed: nothing is replaced, and nothing
+# is said about Undo.
+mv "$ufile" "$tmp/undo-aside.json"; mkdir "$ufile"; : >"$ufile/x"
 msg=$(ws_settings import "$tmp/imp2.json" 2>&1); rc=$?
-rmdir "$scfg/omarchy/hud-workspaces/backups/before-import.json.tmp"
-eq "import: no copy, no import"     "$rc/$(entry_now)" "1/$before"
-[[ $msg == *"nothing was imported"* ]] && ok "import: says nothing was imported" || bad "import: says nothing was imported" "$msg"
+eq "import: no undo copy, nothing replaced" "$rc/$(entry_now)" "1/$before"
+[[ $msg == *"nothing was changed"* && $msg != *"Undo"* ]] && ok "import: says nothing was changed, promises no undo" || bad "import: says nothing was changed, promises no undo" "$msg"
+eq "import: status offers no undo then" "$(ws_settings status | jq -r .undo)" false
+rm -f "$ufile/x"; rmdir "$ufile"; mv "$tmp/undo-aside.json" "$ufile"
+# The settings can't be written after the copy was committed: the copy
+# that was there before is the one that counts again.
+cp "$ufile" "$tmp/undo-before.json"
+chmod 500 "$scfg/omarchy"
+msg=$(ws_settings import "$tmp/imp2.json" 2>&1); rc=$?
+chmod 700 "$scfg/omarchy"
+eq "import: failed write changes nothing" "$rc/$(entry_now)" "1/$before"
+cmp -s "$tmp/undo-before.json" "$ufile" && ok "import: failed write puts the earlier undo copy back" || bad "import: failed write puts the earlier undo copy back"
+[[ -z $(find "$scfg/omarchy/hud-workspaces/backups" "$scfg/omarchy" -maxdepth 1 -name '.*' -type f ! -name .lock) ]] && ok "import: no temporary file left" || bad "import: no temporary file left"
+# Undo puts back exactly what the copy holds: values the import filter
+# would not take (text where a switch is expected, a very long list) too.
+set_entry() { jq --slurpfile e "$1" '.bar.layout.left[0] = ({id: "swordfish.workspaces"} + $e[0])' "$scfg/omarchy/shell.json" >"$tmp/shell.new" && cp "$tmp/shell.new" "$scfg/omarchy/shell.json"; }
+cp "$scfg/omarchy/shell.json" "$tmp/shell-aside.json"; cp "$ufile" "$tmp/undo-aside2.json"
+jq -cn '([range(0;18) | {name: "P\(.)", rooms: [range(0;8) | {name: "r", apps: [range(0;12) | {class: "c", argv: ["prog", ("x" * 250)], cwd: "/home/someone/somewhere"}]}]}] | tojson) as $big
+  | {resetOnBoot: "false", swipeNatural: "false", transitionDuration: "700", profiles: $big, order: "[1,2]"}' >"$tmp/odd.json"
+set_entry "$tmp/odd.json"
+odd=$(entry_now)
+(( $(jq -r '.profiles | length' <<<"$odd") > 262144 )) && ok "undo: the test entry holds a long list" || bad "undo: the test entry holds a long list"
+echo '{"overflow":"shrink"}' >"$tmp/imp5.json"
+ws_settings import "$tmp/imp5.json" >/dev/null
+ws_settings undo >/dev/null
+eq "undo: everything is back, word for word" "$?/$(entry_now | sha256sum)" "0/$(sha256sum <<<"$odd")"
+msg=$(ws_settings undo 2>&1); ws_settings undo >/dev/null 2>&1
+eq "undo: and again after a redo" "$(entry_now | sha256sum)" "$(sha256sum <<<"$odd")"
+cp "$tmp/shell-aside.json" "$scfg/omarchy/shell.json"; cp "$tmp/undo-aside2.json" "$ufile"
+# Nothing to undo when the copy holds what is there already.
+jq -cn --argjson s "$(jq -c 'del(.id, .lastBoot, .fitReserve)' <<<"$before")" '{hudUndo: 1, for: "x", at: 0, settings: $s}' >"$ufile"
+msg=$(ws_settings undo 2>&1); rc=$?
+eq "undo: nothing to undo when nothing differs" "$rc/$(ws_settings status | jq -r .undo)/$(entry_now)" "1/false/$before"
+cp "$tmp/undo-aside2.json" "$ufile"
+# A file with no setting in it changes nothing, the undo copy included.
+echo '{"evil":1,"wrapSwipe":"yes"}' >"$tmp/imp6.json"
+msg=$(ws_settings import "$tmp/imp6.json" 2>&1); rc=$?
+eq "import: a file without settings changes nothing" "$rc/$(entry_now)" "1/$before"
+cmp -s "$tmp/undo-aside2.json" "$ufile" && ok "import: and leaves the undo copy alone" || bad "import: and leaves the undo copy alone"
+# The icon folder from a file: a plain absolute path or ~/..., nothing else.
+for bad_dir in 'vscode://host/x' 'relative/dir' '/a/../b' $'/tmp/a\nb'; do
+  jq -cn --arg d "$bad_dir" '{iconDir: $d, overflow: "shrink"}' >"$tmp/imp7.json"
+  ws_settings import "$tmp/imp7.json" >/dev/null
+  eq "import: icon folder '${bad_dir:0:12}' is not taken" "$(jq -r '.bar.layout.left[0] | has("iconDir")' "$scfg/omarchy/shell.json")" false
+  ws_settings undo >/dev/null
+done
+echo '{"iconDir":"~/Pictures/icons"}' >"$tmp/imp7.json"; ws_settings import "$tmp/imp7.json" >/dev/null
+eq "import: a plain icon folder is taken" "$(jq -r '.bar.layout.left[0].iconDir' "$scfg/omarchy/shell.json")" '~/Pictures/icons'
+ws_settings undo >/dev/null
+eq "import: undo after those" "$(entry_now)" "$before"
+cp "$tmp/undo-aside2.json" "$ufile"
+# A run that was killed after its undo copy went in, before the settings:
+# the next change puts the copy from before it back, and clears leftovers.
+bdir0=$scfg/omarchy/hud-workspaces/backups; cp "$ufile" "$bdir0/.undo-prev.abcdef"
+jq -cn --argjson s "$(jq -c 'del(.id, .lastBoot, .fitReserve)' <<<"$before")" '{hudUndo: 1, for: "killed", at: 0, settings: $s}' >"$ufile"
+: >"$bdir0/.import.zzzzzz"; : >"$scfg/omarchy/.shell.json.zzzzzz"
+echo '{"lastBoot":"abc"}' | ws_settings apply
+cmp -s "$tmp/undo-aside2.json" "$ufile" && ok "killed run: the earlier undo copy is put back" || bad "killed run: the earlier undo copy is put back"
+left=$(find "$bdir0" "$scfg/omarchy" -maxdepth 1 -name '.*' -type f ! -name .lock)
+[[ -z $left ]] && ok "killed run: its leftovers are cleared" || bad "killed run: its leftovers are cleared" "$left"
+# One change at a time: a second one waits for the first.
+( flock 9; sleep 1 ) 9>>"$bdir0/.lock" &
+sleep 0.2; t0=$(date +%s%N)
+echo '{"lastBoot":"abc"}' | ws_settings apply; rc=$?
+(( rc == 0 && ($(date +%s%N) - t0) / 1000000 >= 500 )) && ok "lock: a change waits for the one before it" || bad "lock: a change waits for the one before it" "$rc"
+wait
+# A copy kept by 1.21.1 (plain settings) can still be undone; a broken one can't.
+cp "$ufile" "$tmp/undo-aside.json"
+echo '{"activeStyle":"outline","order":"[1,2]"}' >"$ufile"
+ws_settings undo >/dev/null
+eq "undo: a copy from 1.21.1 still works" "$?/$(jq -r '.bar.layout.left[0].activeStyle' "$scfg/omarchy/shell.json")" 0/outline
+ws_settings undo >/dev/null
+eq "undo: and back again" "$(entry_now)" "$before"
+echo '{"hudUndo":1,"for":"x","settings":"nope"}' >"$ufile"
+msg=$(ws_settings undo 2>&1); rc=$?
+eq "undo: an unreadable copy changes nothing" "$rc/$(entry_now)/$(ws_settings status | jq -r .undo)" "1/$before/false"
+cp "$tmp/undo-aside.json" "$ufile"
 msg=$(ws_settings import "$tmp/nope.json" 2>&1); eq "import: missing file fails" "$?/$(entry_now)" "1/$before"
 # A reboot's fresh start empties the cards; the named ones stay restorable.
 bdir=$scfg/omarchy/hud-workspaces/backups
@@ -546,6 +790,21 @@ ws_settings backup
 eq "backup: named cards kept aside"  "$(jq -r '.labels | fromjson | .["1"].name' "$bdir/before-reset.json")" Mail
 ws_settings restore >/dev/null
 eq "restore: brings the names back"  "$(jq -r '.bar.layout.left[0].labels | fromjson | .["1"].name' "$scfg/omarchy/shell.json")" Mail
+# A restore of the widget's own backup marks nothing as imported.
+eq "restore: own backups are not marked imported" "$(jq -r '.bar.layout.left[0].rooms | fromjson | map(has("imported")) | @json' "$scfg/omarchy/shell.json")" '[false]'
+# The widget adds nothing about Undo to what ws-settings said.
+grep -q 'Undo puts back' "$src/Workspaces.qml" && bad "widget: says nothing about Undo by itself" || ok "widget: says nothing about Undo by itself"
+# Imported rooms and profiles: every way to open one asks first.
+for fn in openRoom requestProfile openProfile reopenProfile; do
+  sed -n "/^  function $fn(/,/^  }/p" "$src/Workspaces.qml" | grep -q 'root.needsReview(' &&
+    ok "widget: $fn asks first for an imported one" || bad "widget: $fn asks first for an imported one"
+done
+eq "widget: only the open functions launch rooms" "$(grep -c 'root.launchRooms(' "$src/Workspaces.qml")" 2
+grep -q 'if (root.reviewDeck(key) !== root.reviewPayload) {' "$src/Workspaces.qml" && ok "widget: confirming is for exactly what was shown" || bad "widget: confirming is for exactly what was shown"
+grep -q 'function roomCommands' "$src/Workspaces.qml" && bad "widget: no cut-off command tooltip left" || ok "widget: no cut-off command tooltip left"
+sed -n '/^  function previewDone(/,/^  }/p' "$src/Workspaces.qml" | grep -q 'slice(' && bad "widget: the command list is never cut" || ok "widget: the command list is never cut"
+sed -n '/^  function previewDone(/,/^  }/p' "$src/Workspaces.qml" | grep -c 'root.plainly(' | grep -qx 4 && ok "widget: hidden characters in the command list are shown as codes" || bad "widget: hidden characters in the command list are shown as codes"
+grep -q 'if (dir.charAt(0) !== "/"' "$src/Workspaces.qml" && grep -q 'xdg-open "\$2"' "$src/Workspaces.qml" && ok "widget: the icon folder is a plain path, opened as file://" || bad "widget: the icon folder is a plain path, opened as file://"
 # The widget reports how these really ended, and asks before a restore.
 grep -q 'root.settingsReplaced("Import")' "$src/Workspaces.qml" && grep -q 'root.settingsReplaced("Restore")' "$src/Workspaces.qml" &&
   ok "widget: import and restore report their result" || bad "widget: import and restore report their result"

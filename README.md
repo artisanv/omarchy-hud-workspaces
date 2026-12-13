@@ -19,7 +19,7 @@ A workspace bar widget for the [Omarchy](https://omarchy.org/) shell: HUD-style 
 cards you can reorder, name, colour and decorate with emoji or your own icons, with transitions that follow
 the order you see on the bar.
 
-Version 1.21.1 · requires Omarchy 4 (Hyprland Lua config) · `jq`, `hyprctl` and `python3` on `PATH` (`ws-setup` also uses `flock`, part of util-linux).
+Version 1.21.2 · requires Omarchy 4 (Hyprland Lua config) · `jq`, `hyprctl` and `python3` on `PATH` (`ws-setup` and `ws-settings` also use `flock` from util-linux and `sha256sum` from coreutils).
 
 **Tested with:** Omarchy 4.6 · Hyprland 0.56 and 0.57 · Quickshell 0.3 · Qt 6.11. Other
 Hyprland versions may work; the widget warns in Settings when yours differs from the
@@ -532,7 +532,9 @@ confirms it.** `install`, `drop` and `remove` all run the same five steps:
 3. **Edits.** Each file is replaced in one step (a temporary file, then a rename), so a
    file is never left half-written. A symlinked config keeps its link. Inside the marked
    blocks only the lines `ws-setup` wrote are ever removed: a block whose end marker was
-   edited or deleted can't take the rest of your file with it.
+   edited or deleted can't take the rest of your file with it. A file that something
+   else changed while `ws-setup` was running (you in an editor, another tool) is never
+   written over: the run stops and that file is left exactly as it is.
 4. **Confirmation.** Hyprland must acknowledge the reload, report no config errors, have
    run the generated file to its end *in that reload*, and its live key bindings must be
    the ones just written. (The loader line uses `pcall`, which would hide an error from
@@ -542,16 +544,24 @@ confirms it.** `install`, `drop` and `remove` all run the same five steps:
 If step 3 or 4 fails, or the run is interrupted (Ctrl+C, a shell restart), every file is
 put back and compared with its copy, and Hyprland must be running what it ran before. The
 message says exactly where things stand: *restored and checked* (exit 1), or which file
-could not be put back and where its copy is (exit 4). Exit 5 means the change is live and
+needs a look and where its copy is (exit 4). The way back undoes only what `ws-setup`
+itself wrote: a file that holds something else by then (an edit made during the run)
+keeps that edit and is named, with the path of the copy from before. Exit 5 means the change is live and
 confirmed but the remembered options couldn't be saved. The panel shows the same message
 and the switch only moves once the change is confirmed. A mistyped option (`--nodrop`)
 is refused instead of installing something else.
 
-If you pasted the snippets from an earlier version of this README into
-`bindings.lua` / `input.lua`, **Install** finds them and moves them into the managed
-file. If you edited a pasted snippet so that it can't be told apart from your own lines,
-Install stops, changes nothing and asks you to delete it yourself. Your own binds that
-call `ws-step` are left alone. If you delete the plugin without running **Remove**, the generated file notices and
+If you pasted the snippets from an earlier version of this README (1.7 to 1.14) into
+`bindings.lua` / `input.lua`, **Install** takes them out, since the managed file does
+their job. It only removes lines that are exactly the published text, one after another:
+`ws-setup` carries those blocks word for word and compares whole lines. A snippet you
+changed, or wrote your own lines into, is yours: Install stops, changes nothing and
+asks you to delete it yourself; **Remove** carries on, leaves it where it is and says
+so (a changed keys snippet goes on binding Super+number until you delete it). Your own
+binds that call `ws-step` are left alone. The same goes for everything else `ws-setup`
+did not write: a stock swipe line you commented out by hand gets no markers and is not
+switched back on by Remove, and a post-update hook you edited is neither replaced nor
+deleted (it says so). If you delete the plugin without running **Remove**, the generated file notices and
 binds nothing, so your keys and swipe go back to stock instead of breaking.
 
 **After an Omarchy update**: updates can rewrite the Hyprland config. The widget checks
@@ -618,11 +628,20 @@ reboot does that), the named ones are kept aside in `before-reset.json`.
   and says so in a notification and in Setup.
 - **Export** writes `~/hud-workspaces-settings-<date>.json`; **Import…** applies one (for
   another machine, or before reinstalling). Only known settings are imported, each
-  type-checked.
+  type-checked. Rooms and profiles from a file are marked as imported: each shows every
+  command it would start and asks before it first runs (see Rooms).
 - **Undo** (shown for a day after an import or restore) puts back exactly what you had
-  before it. Import and Restore first keep your current settings in
-  `before-import.json`; if that copy can't be written, nothing is imported. The panel
-  says how each of these really ended.
+  before it. The copy it uses is made first: your current settings are written to
+  `before-import.json` together with a checksum of the change they belong to, moved
+  into place, read back and checked. Only then is anything replaced; if the copy can't
+  be committed, nothing is. If replacing then fails, or the run is cut short, the
+  earlier copy is put back. Undo writes back exactly what the copy holds, with no
+  filter in between, and checks the result against the copy before it goes in. One
+  settings change runs at a time (a lock). The panel shows what `ws-settings` reported
+  and adds nothing of its own, so Undo is only ever mentioned when that copy exists.
+- From a file, the icon folder (`iconDir`) is only taken when it is a plain absolute
+  path or `~/…`; the widget itself also accepts nothing else and opens it as a
+  `file://` address.
 
 From a terminal:
 `ws-settings backup | export [file] | import <file> | restore | undo | status`.
@@ -703,9 +722,23 @@ through the app's desktop entry, found by its window class.
 Rooms are stored commands, so they're handled as data: each app is saved as an argument
 list (never a shell string), every argument is quoted when it starts, the program must
 exist, and `flatpak run` only takes a plain app id. Rooms saved by versions before 1.15
-are converted when opened (split into words, nothing executed). Treat a `rooms` value
-from someone else like a script: look at it with `ws-room check` before importing it, or
-hover a room's **Open** button, which lists the exact commands it will start.
+are converted when opened (split into words, nothing executed).
+
+**Commands** on a room or profile lists everything it starts, in full: each command
+with every argument and the folder it starts in, card by card for a profile. Nothing
+is cut. The list comes from `ws-room preview`, which uses the launch's own code and
+limits, so it is what would run.
+
+A room or profile that came in through **Import…** is marked *Imported* and its button
+says **Review…**. Pressing it runs nothing: it shows that full list, and only **Run
+these commands** starts it (once; after that it opens like your own). The confirmation
+is for exactly what was shown: if the saved data changed in between, the list is shown
+again. One whose commands are too long to show in full can't be opened at all. Saving a
+room or profile again from your own cards replaces the imported one. Line breaks,
+direction overrides and zero-width characters in a name, folder or command are shown
+as their codes (`\u202e`), so the list can't be made to read differently from what it
+holds. Rooms and profiles imported with 1.21.1 or earlier carry no mark (nothing
+recorded where they came from); **Commands** shows what any of them starts.
 
 ## Troubleshooting
 
@@ -759,6 +792,26 @@ the MIT licence; keep it with this plugin, or remove it from your own fork.
 
 ## Changelog
 
+- **1.21.2**: Three points from the marketplace review of 1.21.1, and what a second
+  review of those fixes found. **Setup keeps outside edits:** `ws-setup` remembers what
+  each file held (and where it really was) when it copied it and after each of its own
+  writes; a file that holds anything else, or was swapped for a link, is never written
+  over, neither by an edit nor by the way back, and is named with the path of its copy.
+  The way back deletes only temporary files it made itself. Old README snippets are
+  removed only when they match the published text line for line; a changed one is left
+  alone (Install stops and says why; Remove carries on and says so). A stock swipe line
+  commented out by hand is no longer adopted, and an edited post-update hook is neither
+  replaced nor deleted. **Undo copy first:** import, restore and undo commit and check
+  the copy Undo uses, tied to that change by a checksum, before any setting is
+  replaced; a failed or interrupted run puts the earlier copy back; Undo writes back
+  exactly what the copy holds (before, values the import filter would not take, or a
+  very long list, could be lost); one change at a time; the panel no longer adds an
+  Undo sentence of its own. **Imported rooms and profiles ask first:** each is marked on
+  import, shows every command in full (`ws-room preview`, the launch's own code and
+  limits) and runs only after **Run these commands**; **Commands** shows the same full
+  list for your own rooms and profiles, replacing the shortened tooltip. An imported
+  icon folder must be a plain path. `ws-setup` and `ws-settings` now also need
+  `sha256sum` (coreutils), `ws-settings` also `flock`.
 - **1.21.1**: Theme colours are read as `Commons.Color` (with `import qs.Commons as
   Commons`): Qt 6.12 has a `Color` type of its own that takes the bare name, which the
   marketplace's compatibility check flags. No change in behaviour or looks; a test keeps
