@@ -507,6 +507,7 @@ BarWidget {
       return
     }
     root.warnAfterCheck = warn === true
+    root.loadConfirmed()
     statusProc.command = ["bash", "-c",
       '"$1" status; "$2" status; hyprctl version -j 2>/dev/null | jq -r .tag',
       "bash", root.setupScript, root.settingsScript]
@@ -1087,6 +1088,7 @@ BarWidget {
     root.applyTransition()
     raiseInputStack()
     root.ensureIconDir()
+    root.loadConfirmed()
     startupCheck.start()
   }
 
@@ -1683,7 +1685,8 @@ BarWidget {
       root.settingsOpen = true
       return
     }
-    room.apps = apps
+    // As many as a room holds when it is read back (30).
+    room.apps = apps.slice(0, 30)
     var list = root.rooms.filter(function(r) {
       return String(r.name).toLowerCase() !== room.name.toLowerCase()
     })
@@ -1694,6 +1697,8 @@ BarWidget {
       root.settingsOpen = true
       return
     }
+    // Read from this computer's own windows just now: on record.
+    root.confirmCommands([room])
     list.push(room)
     root.persistRooms(list)
     var n = room.apps.length
@@ -1708,8 +1713,8 @@ BarWidget {
   function openRoom(index) {
     var room = root.rooms[index]
     if (!room) return
-    // From an imported file: its commands are shown in full and confirmed first.
-    if (root.needsReview(room)) {
+    // Not on record here: its commands are shown in full and confirmed first.
+    if (root.roomAsks(room)) {
       root.showReview("room:" + index)
       return
     }
@@ -1758,20 +1763,84 @@ BarWidget {
     onTriggered: root.armedDelete = ""
   }
 
-  // ---- Everything a room or profile starts, in full ----
-  // The list comes from `ws-room preview`: the code and the limits the
-  // launch itself uses, so what is shown is what would run, every word of
-  // it. A room or profile that came from an imported file starts nothing
-  // until that list was shown and confirmed; confirming is for exactly
-  // what was shown (the same data, compared again at that moment).
-  property string reviewKey: ""      // "room:<index>" or "profile:<index>"
-  property string reviewState: ""    // loading | ready | toolong | failed
-  property string reviewText: ""
-  property string reviewProblem: ""
-  property string reviewPayload: ""  // what the shown list was worked out from
-  readonly property int reviewMaxChars: 20000
+  // ---- Commands confirmed on this computer ----
+  // A room or profile is stored commands. It starts without asking only
+  // if exactly those commands are on record here: saved from this
+  // computer's own windows, or shown in full and confirmed. The record is
+  // by content (one text per room: its apps) and is kept apart from the
+  // settings (`ws-settings confirm`, in the state folder), so nothing in
+  // a settings file can say of itself that it was confirmed, whichever
+  // way it got here: an import by any version, a restored backup, an
+  // undo, an edit by hand. Rooms from before 1.21.3 are not on it, so
+  // each asks once. Until the record has been read, everything asks.
+  property var confirmedApps: ({})   // one room's apps, as text -> true
+  property var confirmQueue: []      // on record here, not written yet
 
-  function needsReview(item) {
+  // A value as text that reads the same however it was stored: keys in
+  // order, no spacing.
+  function stableText(v) {
+    if (v === null || v === undefined) return "null"
+    if (typeof v !== "object") {
+      var plain = JSON.stringify(v)
+      return plain === undefined ? "null" : plain
+    }
+    var out = []
+    if (Array.isArray(v)) {
+      for (var i = 0; i < v.length; i++) out.push(root.stableText(v[i]))
+      return "[" + out.join(",") + "]"
+    }
+    var keys = Object.keys(v).sort()
+    for (var k = 0; k < keys.length; k++) out.push(JSON.stringify(keys[k]) + ":" + root.stableText(v[keys[k]]))
+    return "{" + out.join(",") + "}"
+  }
+
+  // One room's apps, all of them and every field, as that text. "" if
+  // they can't be read (then the room asks, and can't be confirmed).
+  function appsText(room) {
+    var apps = []
+    var raw = room && room.apps ? room.apps : []
+    for (var a = 0; a < (raw.length || 0); a++) apps.push(raw[a])
+    var plain = null
+    try {
+      plain = JSON.parse(JSON.stringify(apps))
+    } catch (e) {
+      plain = null
+    }
+    return Array.isArray(plain) ? root.stableText(plain) : ""
+  }
+
+  function roomConfirmed(room) {
+    var text = root.appsText(room)
+    if (text === "[]") return true   // starts nothing
+    return text !== "" && root.confirmedApps[text] === true
+  }
+
+  // Asks first: marked by an import, or holding commands that aren't on
+  // record here. A room's own fields other than its apps start nothing.
+  function roomAsks(room) {
+    if (!room) return false
+    return room.imported === true || !root.roomConfirmed(room)
+  }
+
+  function profileAsks(p) {
+    if (!p) return false
+    if (p.imported === true) return true
+    var rooms = p.rooms || []
+    for (var i = 0; i < (rooms.length || 0); i++) {
+      if (rooms[i] && root.roomAsks(rooms[i])) return true
+    }
+    return false
+  }
+
+  // By row: "room:<index>" or "profile:<index>".
+  function asks(key) {
+    var item = root.reviewItem(key)
+    if (item === null) return false
+    return String(key).indexOf("room:") === 0 ? root.roomAsks(item) : root.profileAsks(item)
+  }
+
+  // Carries the mark an import leaves (what the row says, not what gates it).
+  function markedImported(item) {
     if (!item) return false
     if (item.imported === true) return true
     var rooms = item.rooms || []
@@ -1780,6 +1849,116 @@ BarWidget {
     }
     return false
   }
+
+  // Put these rooms' commands on record: at once for this session, and
+  // in the file for the next.
+  function confirmCommands(rooms) {
+    var map = {}
+    for (var k in root.confirmedApps) map[k] = true
+    var add = []
+    for (var r = 0; r < (rooms.length || 0); r++) {
+      var text = root.appsText(rooms[r])
+      if (text === "" || text === "[]" || map[text] === true) continue
+      map[text] = true
+      add.push(text)
+    }
+    if (add.length === 0) return
+    root.confirmedApps = map
+    root.confirmQueue = root.confirmQueue.concat(add)
+    root.pumpConfirmed()
+  }
+
+  // What is on record and in use right now (a saved room or a profile's
+  // card). It is recorded again with each new text, which keeps it among
+  // the newest: only what nothing uses any more ever drops off the record.
+  function confirmedInUse() {
+    var out = []
+    var have = {}
+    function take(room) {
+      var text = root.appsText(room)
+      if (text === "" || text === "[]" || have[text] === true || root.confirmedApps[text] !== true) return
+      have[text] = true
+      out.push(text)
+    }
+    for (var i = 0; i < root.rooms.length; i++) take(root.rooms[i])
+    for (var p = 0; p < root.profiles.length; p++) {
+      var inner = root.profiles[p].rooms || []
+      for (var r = 0; r < (inner.length || 0); r++) take(inner[r])
+    }
+    return out
+  }
+
+  function pumpConfirmed() {
+    if (confirmWriter.running || root.confirmQueue.length === 0) return
+    var queue = root.confirmQueue
+    var rest = root.confirmedInUse().filter(function(t) { return queue.indexOf(t) === -1 })
+    confirmWriter.sent = queue.length
+    confirmWriter.payload = JSON.stringify(rest.concat(queue))
+    confirmWriter.running = true
+  }
+
+  // The texts go to ws-settings on stdin, not as arguments (`ps`).
+  Process {
+    id: confirmWriter
+    property string payload: ""
+    property int sent: 0
+    command: [root.settingsScript, "confirm"]
+    stdinEnabled: true
+    onStarted: {
+      write(payload + "\n")
+      payload = ""
+    }
+    onExited: function(code) {
+      if (code !== 0)
+        root.logLine("not every confirmed command could be kept (ws-settings confirm exited " + code + "); those ask again after a restart")
+      root.confirmQueue = root.confirmQueue.slice(sent)
+      Qt.callLater(root.pumpConfirmed)
+    }
+  }
+
+  function loadConfirmed() {
+    if (!confirmedReader.running) confirmedReader.running = true
+  }
+
+  Process {
+    id: confirmedReader
+    command: [root.settingsScript, "confirmed"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var got = null
+        try {
+          got = JSON.parse(String(text))
+        } catch (e) {
+          got = null
+        }
+        if (!got || !Array.isArray(got.confirmed)) return
+        var map = {}
+        var fresh = 0
+        for (var k in root.confirmedApps) map[k] = true
+        for (var i = 0; i < got.confirmed.length; i++) {
+          var t = got.confirmed[i]
+          if (typeof t !== "string" || map[t] === true) continue
+          map[t] = true
+          fresh++
+        }
+        if (fresh > 0) root.confirmedApps = map
+      }
+    }
+  }
+
+  // ---- Everything a room or profile starts, in full ----
+  // The list comes from `ws-room preview`: the code and the limits the
+  // launch itself uses, so what is shown is what would run, every word of
+  // it. A room or profile whose commands aren't on record here starts
+  // nothing until that list was shown and confirmed; confirming is for
+  // exactly what was shown (the same data, compared again at that moment).
+  property string reviewKey: ""      // "room:<index>" or "profile:<index>"
+  property string reviewState: ""    // loading | ready | toolong | failed
+  property string reviewText: ""
+  property string reviewProblem: ""
+  property string reviewPayload: ""  // what the shown list was worked out from
+  readonly property int reviewMaxChars: 20000
 
   function reviewItem(key) {
     var m = /^(room|profile):(\d+)$/.exec(String(key))
@@ -1862,7 +2041,7 @@ BarWidget {
 
   function previewDone(code, text, key, payload) {
     if (root.reviewKey !== key) return   // closed, or another one was asked for
-    var gated = root.needsReview(root.reviewItem(key))
+    var gated = root.asks(key)
     var got = null
     var sent = []
     try {
@@ -1885,14 +2064,24 @@ BarWidget {
       }
       if (apps.length === 0) lines.push("No apps: just the card.")
       for (var a = 0; a < apps.length; a++) {
+        // What runs here now, and what is saved wherever that is not the
+        // same thing: the saved command and folder are what goes on
+        // record, and they are what runs once this computer has them.
         var run = String(apps[a].run || "")
+        var saved = String(apps[a].saved || "")
+        var folder = String(apps[a].cwd || "")
+        var savedFolder = String(apps[a].savedCwd || "")
+        var via = String(apps[a].via || "")
         if (run !== "") {
           lines.push((a + 1) + ". " + root.plainly(run))
-          lines.push("   in " + root.plainly(apps[a].cwd || ""))
+          lines.push("   in " + root.plainly(folder))
+          if (saved !== run) lines.push("   Saved as: " + root.plainly(saved !== "" ? saved : "(nothing)"))
         } else {
           lines.push((a + 1) + ". Not started here (the program is missing or the command isn't usable). Saved as:")
-          lines.push("   " + root.plainly(apps[a].saved || "(nothing)"))
+          lines.push("   " + root.plainly(saved !== "" ? saved : "(nothing)"))
         }
+        if (savedFolder !== "" && savedFolder !== folder) lines.push("   Saved folder: " + root.plainly(savedFolder))
+        if (via !== "") lines.push("   Started through the desktop entry of: " + root.plainly(via))
       }
     }
     if (!ok) {
@@ -1905,7 +2094,7 @@ BarWidget {
     if (all.length > root.reviewMaxChars) {
       root.reviewState = "toolong"
       root.reviewProblem = "Its commands are " + all.length + " characters long, too long to show in full here" +
-        (gated ? ", so it can't be opened: nothing from an imported file runs unless all of it was shown. Delete it, or save it again from your own cards."
+        (gated ? ", so it can't be opened: commands that aren't on record here run only after all of them were shown. Delete it, or save it again from your own cards."
                : ".")
       return
     }
@@ -1914,9 +2103,9 @@ BarWidget {
     root.reviewState = "ready"
   }
 
-  // "Run these commands": only for the list that is on screen. The mark
-  // the import left is cleared (that is the confirmation, kept), then the
-  // usual open runs.
+  // "Run these commands": only for the list that is on screen. Its
+  // commands go on record (that is the confirmation, kept), a mark the
+  // import left is cleared, then the usual open runs.
   function confirmReview() {
     var key = root.reviewKey
     var item = root.reviewItem(key)
@@ -1927,6 +2116,14 @@ BarWidget {
     }
     var index = Number(key.split(":")[1])
     var isRoom = key.indexOf("room:") === 0
+    var shown = []
+    if (isRoom) {
+      shown.push(item)
+    } else {
+      var inner = item.rooms || []
+      for (var r = 0; r < (inner.length || 0); r++) shown.push(inner[r])
+    }
+    root.confirmCommands(shown)
     root.closeReview()
     if (isRoom) {
       root.clearImported("room", index)
@@ -1946,13 +2143,13 @@ BarWidget {
     }
     if (kind === "room") {
       var rooms = root.rooms.slice()
-      if (!rooms[index]) return
+      if (!rooms[index] || !root.markedImported(rooms[index])) return
       rooms[index] = plain(rooms[index])
       root.persistRooms(rooms)
       return
     }
     var profiles = root.profiles.slice()
-    if (!profiles[index]) return
+    if (!profiles[index] || !root.markedImported(profiles[index])) return
     var inner = []
     var raw = profiles[index].rooms || []
     for (var r = 0; r < (raw.length || 0); r++) inner.push(plain(raw[r]))
@@ -2456,6 +2653,8 @@ BarWidget {
       root.profileNotice = "Profile limit reached (" + root.maxProfiles + "). Delete one first."
       return
     }
+    // Read from this computer's own windows just now: on record.
+    root.confirmCommands(p.rooms)
     list.push({ name: p.name, rooms: p.rooms })
     root.persistProfiles(list)
     // The bar is this profile now: opening it again only tops it up.
@@ -2478,7 +2677,7 @@ BarWidget {
   function requestProfile(index) {
     var p = root.profiles[index]
     if (!p) return
-    if (root.needsReview(p)) {
+    if (root.profileAsks(p)) {
       root.showReview("profile:" + index)
       return
     }
@@ -2509,7 +2708,7 @@ BarWidget {
     root.profileConfirm = -1
     var p = root.profiles[index]
     if (!p || root.profileBusy || root.profileOnBar(p) || root.profileMatch(p).dupes.length > 0) return
-    if (root.needsReview(p)) {
+    if (root.profileAsks(p)) {
       root.showReview("profile:" + index)
       return
     }
@@ -2643,7 +2842,7 @@ BarWidget {
   function reopenProfile(index) {
     var p = root.profiles[index]
     if (!p || root.profileBusy || !root.profileOnBar(p)) return
-    if (root.needsReview(p)) {
+    if (root.profileAsks(p)) {
       root.showReview("profile:" + index)
       return
     }
@@ -5545,7 +5744,9 @@ BarWidget {
           required property int index
           readonly property string key: "room:" + index
           readonly property bool reviewing: root.reviewKey === key
-          readonly property bool fromImport: root.needsReview(modelData)
+          // Read the way the gate reads it (the saved list, by row).
+          readonly property bool fromImport: root.asks(key)
+          readonly property bool marked: root.markedImported(root.reviewItem(key))
           width: roomsColumn.width
           height: roomBody.implicitHeight + Style.space(14)
           radius: Style.space(4)
@@ -5614,7 +5815,7 @@ BarWidget {
                   renderType: Text.NativeRendering
                 }
 
-                ImportedMark { visible: roomRow.fromImport }
+                AsksMark { visible: roomRow.fromImport; imported: roomRow.marked }
               }
 
               Row {
@@ -5653,6 +5854,7 @@ BarWidget {
             CommandReview {
               visible: roomRow.reviewing
               gated: roomRow.fromImport
+              imported: roomRow.marked
               what: "room"
             }
           }
@@ -5743,7 +5945,9 @@ BarWidget {
           readonly property bool asking: root.profileConfirm === index
           readonly property string key: "profile:" + index
           readonly property bool reviewing: root.reviewKey === key
-          readonly property bool fromImport: root.needsReview(modelData)
+          // Read the way the gate reads it (the saved list, by row).
+          readonly property bool fromImport: root.asks(key)
+          readonly property bool marked: root.markedImported(root.reviewItem(key))
           width: profilesColumn.width
           height: profileBody.implicitHeight + Style.space(14)
           radius: Style.space(4)
@@ -5794,7 +5998,7 @@ BarWidget {
                   renderType: Text.NativeRendering
                 }
 
-                ImportedMark { visible: profileRow.fromImport }
+                AsksMark { visible: profileRow.fromImport; imported: profileRow.marked }
               }
 
               Row {
@@ -5813,7 +6017,7 @@ BarWidget {
                     : root.profileOnBar(profileRow.modelData) ? "On the bar already: starts any of its apps that aren't open"
                     : root.profilePartial(profileRow.modelData) ? "Brings back only the cards you deleted" : ""
                   onClicked: {
-                    // Both ask first, with the full list, for one from an imported file.
+                    // Both ask first, with the full list, for one that isn't on record here.
                     if (root.profileOnBar(profileRow.modelData)) root.reopenProfile(profileRow.index)
                     else root.requestProfile(profileRow.index)
                   }
@@ -5842,6 +6046,7 @@ BarWidget {
             CommandReview {
               visible: profileRow.reviewing
               gated: profileRow.fromImport
+              imported: profileRow.marked
               what: "profile"
             }
 
@@ -5913,7 +6118,7 @@ BarWidget {
       BodyText {
         text: "\u2022 Open a room from the Rooms tab to get its card and apps back.\n" +
           "\u2022 Saving again under the same name updates the room.\n" +
-          "\u2022 Commands shows everything a room or profile starts, in full. One that came from an imported file shows that list and asks before it first runs.\n" +
+          "\u2022 Commands shows everything a room or profile starts, in full. One whose commands weren't saved or confirmed on this computer (from an imported file, a restored backup, or a version before 1.21.3) shows that list and asks before it first runs.\n" +
           "\u2022 Rooms reopen apps in the same folders, not their contents: Files windows and terminals come back in the folder they were in (a terminal as a fresh shell), browsers open a new window."
       }
 
@@ -6038,7 +6243,9 @@ BarWidget {
           { q: "I closed an app inside a profile card. How do I get it back?",
             a: "Start it again yourself: while all the profile's cards are on the bar the profile stays On. Delete the card instead and Restore brings it back with its apps." },
           { q: "Where are my settings kept?",
-            a: "In ~/.config/omarchy/shell.json, under the swordfish.workspaces entry, with backups in ~/.config/omarchy/hud-workspaces/backups (Setup \u2192 Backup)." },
+            a: "In ~/.config/omarchy/shell.json, under the swordfish.workspaces entry, with backups in ~/.config/omarchy/hud-workspaces/backups (Setup \u2192 Backup). Which commands you confirmed on this computer is kept apart from them, in ~/.local/state/hud-workspaces/confirmed.json." },
+          { q: "Why do my own rooms say \u201cNot confirmed\u201d?",
+            a: "A room opens without asking only if its exact commands were saved or confirmed on this computer, and versions before 1.21.3 kept no record of that. Press Review\u2026, read the list, then Run these commands: once per room or profile." },
           { q: "After an update, Super+number or swipe went back to normal.",
             a: "Updates can rewrite the Hyprland config. Setup \u2192 Hyprland integration \u2192 Re-apply." },
           { q: "Something doesn't work and nothing says why.",
@@ -6097,13 +6304,13 @@ BarWidget {
     }
   }
 
-  // On a room or profile that an import brought in and that hasn't been
-  // confirmed here yet.
-  component ImportedMark: Text {
+  // On a room or profile whose commands aren't on record here yet.
+  component AsksMark: Text {
+    property bool imported: false
     textFormat: Text.PlainText
     width: parent ? parent.width : 0
-    elide: Text.ElideRight
-    text: "\u25cf Imported \u00b7 asks first"
+    wrapMode: Text.WordWrap
+    text: imported ? "\u25cf Imported \u00b7 asks first" : "\u25cf Not confirmed \u00b7 asks first"
     color: Commons.Color.accent
     font.family: Style.font.family
     font.pixelSize: Style.font.caption
@@ -6111,19 +6318,22 @@ BarWidget {
   }
 
   // The full list of what a room or profile starts, under its row. For
-  // one from an imported file (gated) it is also the question: nothing
-  // has run, and only "Run these commands" starts it.
+  // one whose commands aren't on record here (gated) it is also the
+  // question: nothing has run, and only "Run these commands" starts it.
   component CommandReview: Column {
     id: review
     property bool gated: false
+    property bool imported: false
     property string what: "room"
     width: parent ? parent.width : 0
     spacing: Style.space(6)
 
     BodyText {
       text: review.gated
-        ? "This " + review.what + " came from an imported file and hasn't run here yet. " +
-          "Nothing starts until you say so. Everything it would run, in full:"
+        ? (review.imported
+            ? "This " + review.what + " came from an imported file and hasn't run here yet. "
+            : "This " + review.what + "'s commands haven't been confirmed on this computer yet. ") +
+          "Nothing starts until you say so. Everything it would run, in full (where a saved command or folder isn't what runs here today, both are shown, and you are confirming both):"
         : "Everything this " + review.what + " starts, in full:"
       color: review.gated ? Commons.Color.foreground : Util.alpha(Commons.Color.foreground, 0.7)
     }

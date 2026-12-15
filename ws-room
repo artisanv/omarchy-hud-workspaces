@@ -19,10 +19,16 @@
 #   ws-room preview <rooms-json>
 #       for the same rooms launch-deck takes, print what it would run and
 #       start nothing: [{"apps": [{"run": "<command>", "cwd": "<folder>",
-#       "saved": "<the command as it was saved>"}]}], every app in full.
+#       "saved": "<the command as it was saved>", "savedCwd": "<the folder
+#       as it was saved>", "via": "<app id>"}]}], every app in full.
 #       "run" is empty for an app that would be skipped here. It is worked
 #       out by the code launch uses, with the same limits, so the widget
 #       can show everything a room or profile starts before it starts it.
+#       What runs can differ from what was saved (a file manager standing
+#       in for one that is gone, a folder that isn't there, an app started
+#       through its desktop entry: "via") and can change when this
+#       computer does, so the saved command and folder are always given
+#       too, word for word, and the widget shows both where they differ.
 #
 # A room reopens apps, not their contents: a terminal comes back as a fresh
 # shell in the folder it was in, a file manager in the folder it showed, a
@@ -374,6 +380,16 @@ lua_str() {
   printf '"%s"' "$s"
 }
 
+# An old room's shell string (stdin) as a JSON list of words; nothing is run.
+legacy_words() {
+  python3 -I -c '
+import json, shlex, sys
+try:
+    print(json.dumps(shlex.split(sys.stdin.read())))
+except ValueError:
+    print("[]")'
+}
+
 # The validated argv of app <i> in $apps, NUL-separated on stdout; nothing
 # (and a log line) if it isn't safe to start.
 app_argv() {
@@ -384,12 +400,7 @@ app_argv() {
     else [] end' <<<"$apps")
   if [[ $(jq -r 'type' <<<"$argv") == object ]]; then
     # Pre-1.15 room: split the old shell string into words, run nothing.
-    argv=$(jq -r '.legacy' <<<"$argv" | python3 -I -c '
-import json, shlex, sys
-try:
-    print(json.dumps(shlex.split(sys.stdin.read())))
-except ValueError:
-    print("[]")')
+    argv=$(jq -r '.legacy' <<<"$argv" | legacy_words)
   fi
   jq -e --argjson max "$max_arg" 'type == "array" and length > 0 and length <= 64
     and all(.[]; type == "string" and length > 0 and length <= $max and (contains("\u0000") | not))' \
@@ -563,7 +574,7 @@ check() {
 # command whole, and nothing started. Same rooms, same order, same limits
 # (10 rooms, $max_apps apps) and the same app_argv as the launch itself.
 preview() {
-  local rooms=$1 nrooms r n i argv arg run saved out='[]' list
+  local rooms=$1 nrooms r n i argv arg run saved sargv scwd via out='[]' list
   nrooms=$(jq 'if type == "array" then length else error end' <<<"$rooms" 2>/dev/null) ||
     { echo "rooms are not a list" >&2; exit 1; }
   (( nrooms > 10 )) && nrooms=10
@@ -581,12 +592,32 @@ preview() {
         [[ $arg =~ ^[A-Za-z0-9_@%+=:,./-]+$ ]] || arg=${arg@Q}
         run+=${run:+ }$arg
       done
-      # As it was saved, word for word, for an app that is skipped here.
-      saved=$(jq -r --argjson i "$i" '.[$i] |
-        if (.argv | type) == "array" then (.argv | map(tostring) | join(" "))
-        elif (.cmd | type) == "string" then .cmd else "" end' <<<"$apps")
-      list=$(jq -c --arg run "$run" --arg cwd "$(app_cwd "$i")" --arg saved "$saved" \
-        '. + [{run: $run, cwd: $cwd, saved: $saved}]' <<<"$list") || exit 1
+      # As it was saved, word for word and quoted the same way (a word
+      # that isn't text as its JSON): what the launch reads, whatever it
+      # makes of it today. An old room's shell string as it is.
+      saved=""
+      if [[ $(jq -r --argjson i "$i" '.[$i].argv | type' <<<"$apps" 2>/dev/null) == array ]]; then
+        mapfile -d '' -t sargv < <(jq -j --argjson i "$i" \
+          '.[$i].argv[] | (if type == "string" then . else tojson end), "\u0000"' <<<"$apps")
+        for arg in ${sargv[@]+"${sargv[@]}"}; do
+          [[ $arg =~ ^[A-Za-z0-9_@%+=:,./-]+$ ]] || arg=${arg@Q}
+          saved+=${saved:+ }$arg
+        done
+      else
+        saved=$(jq -r --argjson i "$i" '.[$i].cmd // "" | strings' <<<"$apps")
+        [[ -n $saved ]] && mapfile -d '' -t sargv < <(legacy_words <<<"$saved" |
+          jq -j 'if length == 1 and (.[0] | type) == "string" then .[0], "\u0000" else empty end' 2>/dev/null)
+      fi
+      scwd=$(jq -r --argjson i "$i" '.[$i].cwd // "" | if type == "string" then . else tojson end' <<<"$apps")
+      # The app id a bare runtime is started through (see app_argv).
+      via=""
+      if (( ${#sargv[@]} == 1 )) && [[ $saved != "" ]] && bare_runtime "${sargv[0]}"; then
+        via=$(jq -r --argjson i "$i" '.[$i].class // "" | strings' <<<"$apps")
+        [[ ${via,,} == electron* ]] && via=""
+      fi
+      sargv=()
+      list=$(jq -c --arg run "$run" --arg cwd "$(app_cwd "$i")" --arg saved "$saved" --arg scwd "$scwd" --arg via "$via" \
+        '. + [{run: $run, cwd: $cwd, saved: $saved, savedCwd: $scwd, via: $via}]' <<<"$list") || exit 1
     done
     out=$(jq -c --argjson apps "$list" '. + [{apps: $apps}]' <<<"$out") || exit 1
   done

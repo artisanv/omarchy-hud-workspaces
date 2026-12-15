@@ -15,6 +15,10 @@
 #                                 "backup": "<date>", "undo": bool}
 #   ws-settings apply             write settings given as one line of JSON on
 #                                 stdin (the widget's fallback writer)
+#   ws-settings confirmed         {"confirmed": [...]}: the commands on record
+#                                 as saved or confirmed on this computer
+#   ws-settings confirm           add to that record: one line of JSON on
+#                                 stdin, a list of texts, each one room's apps
 #
 # Settings hold folder paths and window titles, so they are private: files
 # and folders written here are only readable by you (umask 077, backups
@@ -31,7 +35,11 @@
 # copy Undo uses (backups/before-import.json) is committed and checked
 # before anything is replaced; if it can't be, nothing is. Rooms and
 # profiles from an imported file are marked, and the widget shows their
-# complete commands and asks before one first runs. The last named cards are also kept aside
+# complete commands and asks before one first runs. The mark is only a
+# label: what lets a room start without asking is the record of commands
+# confirmed on this computer, which is not a setting and is kept apart
+# from them (see "Commands confirmed on this computer").
+# The last named cards are also kept aside
 # (backups/before-reset.json) when a backup would replace them with a bar
 # that has none, as the fresh start after a reboot does.
 
@@ -286,7 +294,8 @@ take_lock() {
 #   a form of it that was not marked; one that can't be read as a list is
 #   left out.
 # - The icon folder is a path the widget creates and opens: only a plain
-#   absolute path (or ~/...) is taken.
+#   absolute path (or ~/...) is taken, and none inside the widget's own
+#   folders (backups, log, the record of confirmed commands).
 mark_imported() {
   jq -c '
     def listed(v): if (v | type) == "string" then (try (v | fromjson) catch null) else v end
@@ -305,7 +314,8 @@ mark_imported() {
     | (if has("iconDir") and ((.iconDir | type) != "string"
           or (.iconDir | test("^(/|~/)") | not)
           or (.iconDir | explode | any(. < 32 or . == 127))
-          or (.iconDir | test("(^|/)\\.\\.(/|$)")))
+          or (.iconDir | test("(^|/)\\.\\.(/|$)"))
+          or (.iconDir | test("(^|/)hud-workspaces(/|$)")))
        then del(.iconDir) else . end)'
 }
 
@@ -419,6 +429,100 @@ do_apply() {
   log "applied $n settings"
 }
 
+# ---- Commands confirmed on this computer -------------------------------------
+# Rooms and profiles are stored commands. The widget starts one without
+# asking only if exactly those commands are on record here: saved from
+# this computer's own windows, or shown in full and confirmed. The record
+# is by content (one text per room: its apps, as the widget writes them)
+# and is not a setting. It is in the state folder, never exported,
+# imported, restored or undone, and no mode here but `confirm` writes it,
+# so nothing a settings file holds can add to it, whichever version
+# brought that file in. Anything not on it asks first, which is how rooms
+# from before 1.21.3 (no record of where they came from) are treated.
+#   {"hudConfirmed": 1, "commands": ["<one room's apps>", ...]}
+seen_file=${XDG_STATE_HOME:-$HOME/.local/state}/hud-workspaces/confirmed.json
+seen_max=400       # texts kept: the ones last recorded (the widget
+                   # records those in use again with each new one)
+seen_len=1048576   # longest text taken: as long as a setting can be
+
+# The record as a JSON list; fails if the file isn't one.
+seen_read() {
+  [[ -f $seen_file ]] || return 1
+  jq -ce --argjson len "$seen_len" '
+    if type == "object" and .hudConfirmed == 1 and (.commands | type) == "array"
+    then [.commands[] | select(type == "string" and length <= $len)] else error end' "$seen_file" 2>/dev/null
+}
+
+# ... or an empty list if there is none or it can't be read as one (then
+# everything asks again).
+seen_list() {
+  seen_read || echo '[]'
+}
+
+do_confirmed() {
+  seen_list | jq -c '{confirmed: .}'
+}
+
+do_confirm() {
+  local line sdir=${seen_file%/*} in old new n given
+  conf_fail() { log "confirm: $1"; exit 1; }
+  IFS= read -r line || [[ -n $line ]] || exit 1
+  take_lock
+  mkdir -p -- "$sdir" && chmod 700 -- "$sdir" 2>/dev/null || conf_fail "no state folder"
+  rm -f -- "$sdir"/.confirm-in.?????? "$sdir"/.confirm-old.?????? "$sdir"/.confirm-new.??????
+  mktmp "$sdir/.confirm-in.XXXXXX" || conf_fail "no temporary file"
+  in=$REPLY
+  mktmp "$sdir/.confirm-old.XXXXXX" || conf_fail "no temporary file"
+  old=$REPLY
+  mktmp "$sdir/.confirm-new.XXXXXX" || conf_fail "no temporary file"
+  new=$REPLY
+  # Only texts that read as a list (a room's apps), none over the limit.
+  printf '%s\n' "$line" | jq -ce --argjson len "$seen_len" '
+    if type == "array" and all(.[]; type == "string") then
+      reduce (.[] | select(length <= $len and ((try (fromjson | type) catch "") == "array"))) as $t
+        ([]; if index($t) != null then . else . + [$t] end)
+    else error end' >"$in" 2>/dev/null || conf_fail "not a list of texts, nothing recorded"
+  n=$(jq 'length' "$in") || conf_fail "not a list of texts, nothing recorded"
+  given=$(printf '%s\n' "$line" | jq 'unique | length') || conf_fail "not a list of texts, nothing recorded"
+  [[ $n != 0 ]] || conf_fail "nothing in it could be recorded"
+  # What is at the record's place is the record or nothing. An empty
+  # folder there goes; a file that can't be read as the record is set
+  # aside, said so, and a new record started (never quietly written over).
+  if [[ -d $seen_file ]]; then
+    rmdir -- "$seen_file" 2>/dev/null || conf_fail "$seen_file is a folder with something in it, nothing recorded"
+  fi
+  if [[ -e $seen_file || -L $seen_file ]]; then
+    if ! seen_read >"$old"; then
+      mv -f -T -- "$seen_file" "$sdir/confirmed.unreadable.json" ||
+        conf_fail "the record can't be read and couldn't be set aside, nothing recorded"
+      log "confirm: the record couldn't be read; it is now confirmed.unreadable.json and a new one was started"
+      echo '[]' >"$old" || conf_fail "the record couldn't be read"
+    fi
+  else
+    echo '[]' >"$old" || conf_fail "the record couldn't be read"
+  fi
+  jq -c --slurpfile add "$in" --argjson max "$seen_max" \
+    '((. - $add[0]) + $add[0]) | .[-$max:] | {hudConfirmed: 1, commands: .}' "$old" >"$new" && [[ -s $new ]] ||
+    conf_fail "the record couldn't be written"
+  # Read back before it goes in: a record, with these texts on it.
+  jq -e --slurpfile add "$in" --argjson max "$seen_max" '
+    .hudConfirmed == 1 and (.commands | type) == "array"
+    and (.commands as $c | all($add[0][-$max:][]; . as $t | $c | index($t) != null))' "$new" >/dev/null 2>&1 ||
+    conf_fail "the record didn't read back right, nothing recorded"
+  chmod 600 -- "$new" 2>/dev/null
+  mv -f -T -- "$new" "$seen_file" || conf_fail "the record couldn't be written"
+  # ... and once more where it now is.
+  seen_read | jq -e --slurpfile add "$in" --argjson max "$seen_max" \
+    '. as $c | all($add[0][-$max:][]; . as $t | $c | index($t) != null)' >/dev/null 2>&1 ||
+    conf_fail "the record isn't there as written"
+  if [[ $n != "$given" ]]; then
+    # Said, not passed over: what was left out asks again after a restart.
+    log "confirm: $n of $given recorded; the rest are too long or not a list of apps"
+    exit 3
+  fi
+  log "confirmed: $n room command list(s) on record"
+}
+
 # The backup Restore uses: the newest one with named cards (the latest,
 # what was kept aside before a reset, then the daily ones), else the
 # newest with rooms or profiles.
@@ -472,5 +576,7 @@ case $mode in
   undo) do_undo ;;
   status) do_status ;;
   apply) do_apply ;;
-  *) echo "usage: ws-settings backup | export [file] | import <file> | restore | undo | status | apply" >&2; exit 2 ;;
+  confirmed) do_confirmed ;;
+  confirm) do_confirm ;;
+  *) echo "usage: ws-settings backup | export [file] | import <file> | restore | undo | status | apply | confirmed | confirm" >&2; exit 2 ;;
 esac

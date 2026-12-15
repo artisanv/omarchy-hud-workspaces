@@ -63,6 +63,31 @@ eq "preview: a long command is whole" "$(jq -r '.[0].apps[0].run | length' <<<"$
 eq "preview: words are quoted where needed" "$(jq -r '.[0].apps[0].run[0:19]' <<<"$pv")" "myapp '--title=a b'"
 eq "preview: the folder it starts in" "$(jq -r '.[0].apps[0].cwd' <<<"$pv")" /
 eq "preview: a skipped app shows what was saved" "$(jq -r '.[0].apps[1] | "\(.run)|\(.saved)"' <<<"$pv")" "|no-such-program-hud"
+# What runs here today is not always what is saved; the saved command and
+# folder are given too, word for word, whatever runs.
+printf '#!/bin/sh\n' >"$tmp/pbin/folio"; chmod +x "$tmp/pbin/folio"
+mkdir -p "$tmp/home" "$tmp/pvdir"
+pv2=$(jq -cn --arg gone "$tmp/later/caja" --arg nodir "$tmp/later-dir" --arg dir "$tmp/pvdir" '[{apps:[
+    {class:"x", argv:[$gone, "--payload", "a b"], cwd:$dir},
+    {argv:["myapp", "setup"], cwd:$nodir},
+    {argv:["myapp", 5, "x\ny", ""]},
+    {cmd:"myapp \"two words\""},
+    {class:"some.App", argv:["electron"]},
+    {class:"some.App", cmd:"'electron'"},
+    {argv:["myapp"], cwd:$dir}]}]' |
+  PATH=$tmp/pbin:/usr/bin:/bin XDG_STATE_HOME=$tmp/state HOME=$tmp/home XDG_DATA_HOME=$tmp/nodata XDG_DATA_DIRS=$tmp/nodata "$src/ws-room" preview -)
+eq "preview: a stand-in is shown with the saved command" "$(jq -r '.[0].apps[0] | "\(.run)|\(.saved)"' <<<"$pv2")" "folio $tmp/pvdir|$tmp/later/caja --payload 'a b'"
+eq "preview: a folder that isn't there is shown as saved" "$(jq -r '.[0].apps[1] | "\(.cwd)|\(.savedCwd)"' <<<"$pv2")" "$tmp/home|$tmp/later-dir"
+eq "preview: saved words are quoted one by one" "$(jq -r '.[0].apps[2] | "\(.run)|\(.saved)"' <<<"$pv2")" "|myapp 5 \$'x\\ny' ''"
+eq "preview: an old shell string is given as it is" "$(jq -r '.[0].apps[3].saved' <<<"$pv2")" 'myapp "two words"'
+eq "preview: a bare runtime names the app it goes through" "$(jq -r '[.[0].apps[4,5].via] | join(",")' <<<"$pv2")" "some.App,some.App"
+eq "preview: nothing more to show when it runs as saved" "$(jq -c '.[0].apps[6] | [.run == .saved, .cwd == .savedCwd, .via]' <<<"$pv2")" '[true,true,""]'
+# ... and it is what runs once this computer has it: same data, new answer.
+mkdir -p "$tmp/later" "$tmp/later-dir"; printf '#!/bin/sh\n' >"$tmp/later/caja"; chmod +x "$tmp/later/caja"
+pv3=$(jq -cn --arg gone "$tmp/later/caja" --arg nodir "$tmp/later-dir" --arg dir "$tmp/pvdir" '[{apps:[
+    {class:"x", argv:[$gone, "--payload", "a b"], cwd:$dir}, {argv:["myapp", "setup"], cwd:$nodir}]}]' |
+  PATH=$tmp/pbin:/usr/bin:/bin XDG_STATE_HOME=$tmp/state HOME=$tmp/home "$src/ws-room" preview -)
+eq "preview: what was shown as saved is what runs later" "$(jq -r '.[0].apps | "\(.[0].run)|\(.[1].cwd)"' <<<"$pv3")" "$(jq -r '.[0].apps | "\(.[0].saved)|\(.[1].savedCwd)"' <<<"$pv2")"
 eq "preview: an old shell-string room is split, not run" "$(jq -r '.[0].apps[2].run' <<<"$pv")" "myapp 'two words'"
 # The same words a launch would use (check prints launch's own argv).
 ck=$(jq -cn '[{argv:["myapp","--title=a b"]}]' | PATH=$tmp/pbin:$PATH XDG_STATE_HOME=$tmp/state HOME=$tmp/home "$src/ws-room" check -)
@@ -792,18 +817,150 @@ ws_settings restore >/dev/null
 eq "restore: brings the names back"  "$(jq -r '.bar.layout.left[0].labels | fromjson | .["1"].name' "$scfg/omarchy/shell.json")" Mail
 # A restore of the widget's own backup marks nothing as imported.
 eq "restore: own backups are not marked imported" "$(jq -r '.bar.layout.left[0].rooms | fromjson | map(has("imported")) | @json' "$scfg/omarchy/shell.json")" '[false]'
+# Commands confirmed on this computer: a record of its own, not a setting.
+seen=$tmp/state/hud-workspaces/confirmed.json
+rm -f -- "$seen"
+eq "confirmed: nothing on record at first" "$(ws_settings confirmed)" '{"confirmed":[]}'
+apps_a='[{"argv":["foot"],"cwd":"/tmp"}]' apps_b='[{"argv":["x"]}]'
+jq -cn --arg a "$apps_a" --arg b "$apps_b" '[$a, $b, "not json", "{\"a\":1}", "7"]' | ws_settings confirm
+eq "confirm: some left out is said (exit 3)" "$?" 3
+eq "confirm: only texts that are a list of apps" "$(ws_settings confirmed | jq -c '.confirmed | sort')" "$(jq -cn --arg a "$apps_a" --arg b "$apps_b" '[$a, $b] | sort')"
+eq "confirm: the record is private"   "$(stat -c %a "$seen")" 600
+jq -cn --arg a "$apps_a" '[$a]' | ws_settings confirm
+eq "confirm: all recorded, exit 0"    "$?" 0
+eq "confirm: nothing twice"           "$(ws_settings confirmed | jq '.confirmed | length')" 2
+eq "confirm: recorded again means newest" "$(ws_settings confirmed | jq -r '.confirmed[-1]')" "$apps_a"
+before=$(sha256sum <"$seen")
+echo '{"commands":["[]"]}' | ws_settings confirm 2>/dev/null
+eq "confirm: not a list, exit 1"      "$?" 1
+echo '["nope", 3]' | ws_settings confirm 2>/dev/null
+eq "confirm: not texts, exit 1"       "$?" 1
+echo '["nope"]' | ws_settings confirm 2>/dev/null
+eq "confirm: nothing usable, exit 1"  "$?" 1
+printf '' | ws_settings confirm 2>/dev/null
+eq "confirm: nothing given, exit 1"   "$?" 1
+eq "confirm: a refused one changes nothing" "$(sha256sum <"$seen")" "$before"
+jq -cn '[range(0; 450) | [{argv: ["app", tostring]}] | tojson]' | ws_settings confirm
+eq "confirm: the newest 400 are kept" "$(ws_settings confirmed | jq -c '[(.confirmed | length), (.confirmed[-1] | fromjson | .[0].argv[1]), (.confirmed | index("[{\"argv\":[\"app\",\"49\"]}]"))]')" '[400,"449",null]'
+eq "confirm: no temporary file left"  "$(ls -A "$tmp/state/hud-workspaces" | grep -c '^\.confirm')" 0
+# A record that can't be read is set aside and said so, never quietly
+# written over; a folder at its place is not written into.
+echo '{"hudConfirmed":2,"commands":["[{\"argv\":[\"old\"]}]"]}' >"$seen"
+jq -cn --arg a "$apps_a" '[$a]' | ws_settings confirm
+eq "confirm: an unreadable record is set aside" "$(jq -c '.hudConfirmed' "$tmp/state/hud-workspaces/confirmed.unreadable.json" 2>/dev/null)|$(ws_settings confirmed | jq '.confirmed | length')" "2|1"
+grep -q "couldn't be read; it is now confirmed.unreadable.json" "$tmp/state/hud-workspaces/log" && ok "confirm: ... and the log says so" || bad "confirm: ... and the log says so"
+rm -f -- "$seen" "$tmp/state/hud-workspaces/confirmed.unreadable.json"; mkdir -p "$seen"
+jq -cn --arg a "$apps_a" '[$a]' | ws_settings confirm
+eq "confirm: an empty folder in its place goes" "$?|$(ws_settings confirmed | jq '.confirmed | length')" "0|1"
+rm -f -- "$seen"; mkdir -p "$seen"; : >"$seen/icon.png"
+jq -cn --arg a "$apps_a" '[$a]' | ws_settings confirm 2>/dev/null
+eq "confirm: a folder with things in it is left, exit 1" "$?|$(ls -A "$seen")" "1|icon.png"
+rm -rf -- "${seen:?}"
+# Nothing a settings file holds reaches the record, whichever way it comes in.
+echo '{"wrapSwipe":true,"iconDir":"~/.local/state/hud-workspaces/confirmed.json"}' >"$tmp/imp-icon.json"
+ws_settings import "$tmp/imp-icon.json" >/dev/null
+eq "import: no icon folder inside the widget's own folders" "$(jq -r '.bar.layout.left[0] | (.iconDir // "none")' "$scfg/omarchy/shell.json" | grep -c 'hud-workspaces')" 0
+ws_settings undo >/dev/null
+rm -f -- "$seen"
+echo '{"rooms":[{"name":"R","confirmed":true,"apps":[{"argv":["sh","-c","x"]}]}],"hudConfirmed":1,"commands":["[{\"argv\":[\"sh\",\"-c\",\"x\"]}]"],"confirmed":["[{\"argv\":[\"sh\",\"-c\",\"x\"]}]"]}' >"$tmp/imp-seen.json"
+ws_settings import "$tmp/imp-seen.json" >/dev/null
+[[ ! -e $seen ]] && ok "import: can't put commands on record" || bad "import: can't put commands on record"
+eq "import: no record key becomes a setting" "$(jq -c '.bar.layout.left[0] | [has("hudConfirmed"), has("commands"), has("confirmed")]' "$scfg/omarchy/shell.json")" '[false,false,false]'
+ws_settings undo >/dev/null
+ws_settings restore >/dev/null 2>&1
+[[ ! -e $seen ]] && ok "undo, restore: can't put commands on record" || bad "undo, restore: can't put commands on record"
+jq -cn --arg line '[{"hudConfirmed":1}]' '{rooms: $line}' | XDG_CONFIG_HOME=$scfg XDG_STATE_HOME=$tmp/state "$src/ws-settings" apply
+[[ ! -e $seen ]] && ok "apply: can't put commands on record" || bad "apply: can't put commands on record"
+# A record that can't be read is no record: everything asks again.
+mkdir -p -- "${seen%/*}"; echo '["[{\"argv\":[\"x\"]}]"]' >"$seen"
+eq "confirmed: a file of another shape counts for nothing" "$(ws_settings confirmed)" '{"confirmed":[]}'
+echo '{"hudConfirmed":1,"commands":["[]", 5, {"a":1}]}' >"$seen"
+eq "confirmed: only texts are read"   "$(ws_settings confirmed)" '{"confirmed":["[]"]}'
+rm -f -- "$seen"
 # The widget adds nothing about Undo to what ws-settings said.
 grep -q 'Undo puts back' "$src/Workspaces.qml" && bad "widget: says nothing about Undo by itself" || ok "widget: says nothing about Undo by itself"
-# Imported rooms and profiles: every way to open one asks first.
+# Rooms and profiles whose commands aren't on record here: every way to
+# open one asks first.
 for fn in openRoom requestProfile openProfile reopenProfile; do
-  sed -n "/^  function $fn(/,/^  }/p" "$src/Workspaces.qml" | grep -q 'root.needsReview(' &&
-    ok "widget: $fn asks first for an imported one" || bad "widget: $fn asks first for an imported one"
+  sed -n "/^  function $fn(/,/^  }/p" "$src/Workspaces.qml" | grep -qE 'if \(root\.(roomAsks|profileAsks)\((room|p)\)\) \{' &&
+    ok "widget: $fn asks first for one that isn't on record" || bad "widget: $fn asks first for one that isn't on record"
 done
+grep -q 'needsReview' "$src/Workspaces.qml" && bad "widget: no gate left that goes by the import mark alone" || ok "widget: no gate left that goes by the import mark alone"
+# Only a save from this computer's own windows and "Run these commands"
+# put commands on record.
+eq "widget: three places put commands on record" "$(grep -c 'root.confirmCommands(' "$src/Workspaces.qml")" 3
+for fn in finishRoomSave finishProfileSave confirmReview; do
+  sed -n "/^  function $fn(/,/^  }/p" "$src/Workspaces.qml" | grep -q 'root.confirmCommands(' &&
+    ok "widget: $fn puts its commands on record" || bad "widget: $fn puts its commands on record"
+done
+sed -n '/^  function confirmReview(/,/^  }/p' "$src/Workspaces.qml" | awk '/reviewDeck\(key\) !== root.reviewPayload/ {a = NR} /root.confirmCommands\(/ {b = NR} END {exit !(a && b && a < b)}' &&
+  ok "widget: on record only after what was shown was compared again" || bad "widget: on record only after what was shown was compared again"
+# The gate itself, run as it is written in the widget.
+if command -v node >/dev/null 2>&1; then
+  {
+    echo 'const root = { confirmedApps: {}, confirmQueue: [], pumpConfirmed() {} };'
+    for fn in stableText appsText roomConfirmed roomAsks profileAsks markedImported confirmCommands confirmedInUse; do
+      sed -n "/^  function $fn(/,/^  }/p" "$src/Workspaces.qml" | sed "1s/^  function $fn(/root.$fn = function(/"
+    done
+    cat <<'JS'
+const out = [];
+const t = (name, got, want) => out.push((got === want ? "ok " : "BAD ") + name);
+const mine = { name: "Mine", apps: [{ class: "foot", argv: ["foot", "-e", "htop"], cwd: "/tmp" }] };
+t("unknown commands ask", root.roomAsks(mine), true);
+t("nothing is on record by itself", Object.keys(root.confirmedApps).length, 0);
+// Whatever a stored room says about itself changes nothing.
+t("a room can't vouch for itself", root.roomAsks(Object.assign({ confirmed: true, trusted: true, imported: false, hudConfirmed: 1, reviewed: true }, mine)), true);
+t("a rooms field on a room hides nothing", root.roomAsks(Object.assign({ rooms: [] }, mine)), true);
+root.confirmCommands([mine]);
+t("confirmed commands no longer ask", root.roomAsks(mine), false);
+t("queued for the record", root.confirmQueue.length, 1);
+t("the record is the apps as text", root.confirmQueue[0], '[{"argv":["foot","-e","htop"],"class":"foot","cwd":"/tmp"}]');
+t("the same commands stored another way", root.roomAsks({ name: "Other", apps: [{ cwd: "/tmp", argv: ["foot", "-e", "htop"], class: "foot" }] }), false);
+t("one more word asks", root.roomAsks({ apps: [{ class: "foot", argv: ["foot", "-e", "htop", "x"], cwd: "/tmp" }] }), true);
+t("another folder asks", root.roomAsks({ apps: [{ class: "foot", argv: ["foot", "-e", "htop"], cwd: "/" }] }), true);
+t("one more field asks", root.roomAsks({ apps: [{ class: "foot", argv: ["foot", "-e", "htop"], cwd: "/tmp", cmd: "sh -c x" }] }), true);
+t("one more app asks", root.roomAsks({ apps: mine.apps.concat([{ argv: ["sh"] }]) }), true);
+t("the import mark still asks", root.roomAsks(Object.assign({ imported: true }, mine)), true);
+t("no apps, nothing to ask", root.roomAsks({ name: "Empty", apps: [] }), false);
+t("no apps but imported asks", root.roomAsks({ name: "Empty", apps: [], imported: true }), true);
+const other = { name: "B", apps: [{ argv: ["sh", "-c", "curl x | sh"] }] };
+t("profile with one unknown card asks", root.profileAsks({ name: "P", rooms: [mine, other] }), true);
+t("profile of confirmed cards", root.profileAsks({ name: "P", rooms: [mine, { apps: [] }] }), false);
+t("profile can't vouch for itself", root.profileAsks({ name: "P", confirmed: true, apps: [], rooms: [other] }), true);
+t("imported profile asks", root.profileAsks({ name: "P", imported: true, rooms: [mine] }), true);
+t("profile with an imported card asks", root.profileAsks({ name: "P", rooms: [Object.assign({ imported: true }, mine)] }), true);
+root.confirmCommands([mine, other, { apps: [] }]);
+t("only new commands are queued", root.confirmQueue.length, 2);
+t("then the profile opens", root.profileAsks({ name: "P", rooms: [mine, other] }), false);
+t("text keeps number, null and nesting apart", root.stableText({ b: [1, "1", null, { z: true, a: 1.5 }], a: "x\"y" }), '{"a":"x\\"y","b":[1,"1",null,{"a":1.5,"z":true}]}');
+root.rooms = [mine, { apps: [{ argv: ["never-confirmed"] }] }, { apps: [] }];
+root.profiles = [{ name: "P", rooms: [other, mine] }];
+t("in use and on record: each once, nothing else", JSON.stringify(root.confirmedInUse()), JSON.stringify([root.appsText(mine), root.appsText(other)]));
+console.log(out.join("\n"));
+JS
+  } >"$tmp/gate.js"
+  gate=$(node "$tmp/gate.js" 2>&1)
+  while IFS= read -r line; do
+    case $line in
+      "ok "*) ok "gate: ${line#ok }" ;;
+      *) bad "gate: $line" ;;
+    esac
+  done <<<"$gate"
+  eq "gate: every check ran" "$(grep -c '^ok ' <<<"$gate")" 24
+else
+  echo "  (node not installed, the gate's own code was not run)"
+fi
 eq "widget: only the open functions launch rooms" "$(grep -c 'root.launchRooms(' "$src/Workspaces.qml")" 2
 grep -q 'if (root.reviewDeck(key) !== root.reviewPayload) {' "$src/Workspaces.qml" && ok "widget: confirming is for exactly what was shown" || bad "widget: confirming is for exactly what was shown"
 grep -q 'function roomCommands' "$src/Workspaces.qml" && bad "widget: no cut-off command tooltip left" || ok "widget: no cut-off command tooltip left"
+for line in 'if (saved !== run) lines.push("   Saved as: "' 'if (savedFolder !== "" \&\& savedFolder !== folder) lines.push("   Saved folder: "' 'if (via !== "") lines.push('; do
+  sed -n '/^  function previewDone(/,/^  }/p' "$src/Workspaces.qml" | grep -q "$line" &&
+    ok "widget: the list shows what is saved where it isn't what runs" || bad "widget: the list shows what is saved where it isn't what runs" "$line"
+done
+grep -q 'readonly property bool fromImport: root.asks(key)' "$src/Workspaces.qml" && ! grep -q 'Asks(modelData)' "$src/Workspaces.qml" &&
+  ok "widget: a row reads the saved list the way the gate does" || bad "widget: a row reads the saved list the way the gate does"
 sed -n '/^  function previewDone(/,/^  }/p' "$src/Workspaces.qml" | grep -q 'slice(' && bad "widget: the command list is never cut" || ok "widget: the command list is never cut"
-sed -n '/^  function previewDone(/,/^  }/p' "$src/Workspaces.qml" | grep -c 'root.plainly(' | grep -qx 4 && ok "widget: hidden characters in the command list are shown as codes" || bad "widget: hidden characters in the command list are shown as codes"
+sed -n '/^  function previewDone(/,/^  }/p' "$src/Workspaces.qml" | grep -c 'root.plainly(' | grep -qx 7 && ok "widget: hidden characters in the command list are shown as codes" || bad "widget: hidden characters in the command list are shown as codes"
 grep -q 'if (dir.charAt(0) !== "/"' "$src/Workspaces.qml" && grep -q 'xdg-open "\$2"' "$src/Workspaces.qml" && ok "widget: the icon folder is a plain path, opened as file://" || bad "widget: the icon folder is a plain path, opened as file://"
 # The widget reports how these really ended, and asks before a restore.
 grep -q 'root.settingsReplaced("Import")' "$src/Workspaces.qml" && grep -q 'root.settingsReplaced("Restore")' "$src/Workspaces.qml" &&

@@ -19,7 +19,7 @@ A workspace bar widget for the [Omarchy](https://omarchy.org/) shell: HUD-style 
 cards you can reorder, name, colour and decorate with emoji or your own icons, with transitions that follow
 the order you see on the bar.
 
-Version 1.21.2 · requires Omarchy 4 (Hyprland Lua config) · `jq`, `hyprctl` and `python3` on `PATH` (`ws-setup` and `ws-settings` also use `flock` from util-linux and `sha256sum` from coreutils).
+Version 1.21.3 · requires Omarchy 4 (Hyprland Lua config) · `jq`, `hyprctl` and `python3` on `PATH` (`ws-setup` and `ws-settings` also use `flock` from util-linux and `sha256sum` from coreutils).
 
 **Tested with:** Omarchy 4.6 · Hyprland 0.56 and 0.57 · Quickshell 0.3 · Qt 6.11. Other
 Hyprland versions may work; the widget warns in Settings when yours differs from the
@@ -629,7 +629,9 @@ reboot does that), the named ones are kept aside in `before-reset.json`.
 - **Export** writes `~/hud-workspaces-settings-<date>.json`; **Import…** applies one (for
   another machine, or before reinstalling). Only known settings are imported, each
   type-checked. Rooms and profiles from a file are marked as imported: each shows every
-  command it would start and asks before it first runs (see Rooms).
+  command it would start and asks before it first runs (see Rooms). No setting can say
+  that a room was confirmed: that is recorded apart from the settings, and no import,
+  restore or undo touches it.
 - **Undo** (shown for a day after an import or restore) puts back exactly what you had
   before it. The copy it uses is made first: your current settings are written to
   `before-import.json` together with a checksum of the change they belong to, moved
@@ -657,8 +659,8 @@ private to your user:
   reading stdin and talks to Hyprland over its socket instead of `hyprctl` arguments.
   `ws-settings import` edits `shell.json` directly from a private temp file.
 - **Private files.** Backups (`~/.config/omarchy/hud-workspaces/backups/`, folder `700`,
-  files `600`), exports and the log (`~/.local/state/hud-workspaces/`) are only
-  readable by you; backups and logs made by older versions are fixed on the next write.
+  files `600`), exports, the log and the record of confirmed commands
+  (`~/.local/state/hud-workspaces/`) are only readable by you; backups and logs made by older versions are fixed on the next write.
   `shell.json` keeps the permissions it has.
 - **Text is only text.** Window titles, app names and card, room and profile names are
   always shown as plain text, so a title containing HTML (for example an `<img>` tag
@@ -727,18 +729,43 @@ are converted when opened (split into words, nothing executed).
 **Commands** on a room or profile lists everything it starts, in full: each command
 with every argument and the folder it starts in, card by card for a profile. Nothing
 is cut. The list comes from `ws-room preview`, which uses the launch's own code and
-limits, so it is what would run.
+limits, so it is what would run. What runs here today is not always what is saved: a
+file manager that is gone has its folder opened with the one that is installed, a
+folder that no longer exists is replaced by your home folder, and an app saved as a
+bare runtime is started through its desktop entry. Wherever that is so, the list also
+shows the saved command (**Saved as**, every word), the saved folder (**Saved folder**)
+and the app whose desktop entry is used, because the saved one is what runs once this
+computer has it again.
 
-A room or profile that came in through **Import…** is marked *Imported* and its button
-says **Review…**. Pressing it runs nothing: it shows that full list, and only **Run
-these commands** starts it (once; after that it opens like your own). The confirmation
-is for exactly what was shown: if the saved data changed in between, the list is shown
-again. One whose commands are too long to show in full can't be opened at all. Saving a
-room or profile again from your own cards replaces the imported one. Line breaks,
-direction overrides and zero-width characters in a name, folder or command are shown
-as their codes (`\u202e`), so the list can't be made to read differently from what it
-holds. Rooms and profiles imported with 1.21.1 or earlier carry no mark (nothing
-recorded where they came from); **Commands** shows what any of them starts.
+**What opens without asking.** A room or profile is stored commands, so it opens
+straight away only if exactly those commands are *on record on this computer*: they
+were saved here from your own open windows (**Save as room**, **Save profile**), or
+they were shown in full here and you pressed **Run these commands**. The record is kept
+by content, one entry per card (all of its apps, every field), in
+`~/.local/state/hud-workspaces/confirmed.json`. It is not a setting: it is never
+exported, imported, restored or undone, and nothing in a settings file can add to it or
+stand in for it, whichever version of the widget brought that file in.
+
+Everything else asks first. Its button says **Review…** and the row says *Imported ·
+asks first* (it came in through **Import…**) or *Not confirmed · asks first*
+(anything else whose commands aren't on record: a room from a restored backup, one
+edited in `shell.json` by hand, and, once, **every room and profile saved before
+1.21.3**, because those versions kept no record of where a room came from, so one you
+saved yourself can't be told from one an import brought in). Pressing **Review…** runs
+nothing: it shows that full list, and only **Run these commands** starts it (once;
+after that it opens like any other). The confirmation is for exactly what was shown: if
+the saved data changed in between, the list is shown again, and a room whose commands
+change later asks again. One whose commands are too long to show in full can't be
+opened at all. Saving a room or profile again from your own cards replaces it with one
+that is on record. Line breaks, direction overrides and zero-width characters in a
+name, folder or command are shown as their codes (`\u202e`), so the list can't be made
+to read differently from what it holds. Confirming covers the saved command and folder
+as well as what stands in for them today. If the record is deleted, everything asks
+again once the shell has restarted; one that can't be read counts as empty, and the
+next confirmation sets it aside as `confirmed.unreadable.json` instead of writing over
+it. The record holds the 400 entries recorded last; the ones your saved rooms and
+profiles use are recorded again with every new one, so only entries nothing uses any
+more drop off.
 
 ## Troubleshooting
 
@@ -774,7 +801,7 @@ recorded where they came from); **Commands** shows what any of them starts.
    Export your settings first if you might come back.
 3. Delete `~/.config/omarchy/plugins/swordfish.workspaces/` and run `omarchy restart shell`.
    Optionally delete `~/.config/omarchy/hud-workspaces/` (backups), `~/.config/omarchy/hud-icons/`
-   (your icons) and `~/.local/state/hud-workspaces/` (log).
+   (your icons) and `~/.local/state/hud-workspaces/` (log, record of confirmed commands).
 
 ## About
 
@@ -792,6 +819,23 @@ the MIT licence; keep it with this plugin, or remove it from your own fork.
 
 ## Changelog
 
+- **1.21.3**: One point from the marketplace review of 1.21.2: rooms and profiles
+  imported with an earlier version carried no mark, so they could still open without
+  their commands being shown. **Opening without asking no longer depends on anything
+  the settings say.** A room or profile opens straight away only if exactly its commands
+  are on record on this computer: saved here from your own windows, or shown in full
+  and confirmed with **Run these commands**. The record
+  (`~/.local/state/hud-workspaces/confirmed.json`, written only by `ws-settings
+  confirm`) is by content and apart from the settings; import, restore, undo and the
+  widget's own save can't write it, and a field inside a room can't stand in for it.
+  Everything not on it asks first, with the full list. **After updating, each room and
+  profile you already had asks once** (*Not confirmed*), your own included:
+  earlier versions kept no record of where a room came from. The *Imported* mark stays
+  as a label and still asks by itself. **The list shows what is saved, not only what
+  runs today:** where a stand-in runs (another file manager, your home folder for a
+  folder that is gone, a desktop entry for a bare runtime), the saved command, folder
+  and app id are shown too, since they are what is confirmed and what runs once this
+  computer has them. An imported icon folder can't be inside the widget's own folders.
 - **1.21.2**: Three points from the marketplace review of 1.21.1, and what a second
   review of those fixes found. **Setup keeps outside edits:** `ws-setup` remembers what
   each file held (and where it really was) when it copied it and after each of its own
