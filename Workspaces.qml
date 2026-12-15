@@ -570,9 +570,13 @@ BarWidget {
     if (root.settingsState.looksReset === true)
       msgs.push("Your cards and rooms look reset. Right-click + \u2192 Setup \u2192 Restore backup.")
     if (msgs.length === 0) return
-    var flag = (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/hud-workspaces-warned"
+    // Once per session: a flag in your own runtime folder. Without one
+    // there is no flag (never a file in /tmp, which others can write to).
+    var rt = String(Quickshell.env("XDG_RUNTIME_DIR") || "")
+    var flag = rt !== "" ? rt + "/hud-workspaces-warned" : ""
     Quickshell.execDetached(["sh", "-c",
-      '[ -e "$1" ] && exit 0; : > "$1"; notify-send -a "HUD Workspaces" "HUD Workspaces" "$2"',
+      'if [ -n "$1" ]; then [ -e "$1" ] || [ -L "$1" ] && exit 0; : > "$1"; fi; ' +
+      'notify-send -a "HUD Workspaces" "HUD Workspaces" "$2"',
       "sh", flag, msgs.join("\n")])
     root.logLine("warned: " + msgs.join(" | "))
   }

@@ -47,6 +47,22 @@
 # the run was going on is never written over, neither by an edit nor by
 # the way back: it is left as it is and named.
 #
+# What ws-setup deletes is only what it can show to be its own. `remove`
+# deletes hud_workspaces.lua only when it is a plain file holding exactly
+# what ws-setup writes, and neither it nor a folder on the way to it is
+# a link. Where one is (a dotfiles setup), nothing is followed and
+# nothing deleted; a file that was edited stays too. What stayed is
+# named, and nothing loads it any more. `install` and `drop` write
+# through such a link (so it stays a link), but only over a file whose
+# first line is ws-setup's own; anything else under that name is left
+# alone and the run stops before changing anything. The post-update hook
+# is replaced or deleted only while it is a plain file holding exactly
+# what ws-setup wrote, and the remembered options (setup.json) are never
+# written through a link. The one delete that can go through a link is
+# on the way back from a failed run: a file that run itself created
+# (nothing was there before, and it still holds exactly what the run
+# wrote) is taken away again.
+#
 # Exit status: 0 done and confirmed · 1 failed, nothing changed (or the
 # previous config is back and verified) · 2 usage · 3 `drop` without an
 # install · 4 failed and the previous state could not be fully confirmed
@@ -272,7 +288,7 @@ put() {
     # Noted before the rename, so a run that is interrupted right after
     # it still knows this content as its own.
     tx_writing[$f]=$new
-    if mv -f -- "$tmp" "$f"; then
+    if mv -f -T -- "$tmp" "$f"; then
       tx_known[$f]=$new
       unset "tx_writing[$f]"
       return 0
@@ -828,8 +844,44 @@ remove_loader() {
   return 0
 }
 
+# The first line of every file ws-setup generates.
+gen_head=$(generated)
+gen_head=${gen_head%%$'\n'*}
+
+# May the generated file be written? Yes when nothing is there (a link
+# that points at nothing, or an empty file, included), or when what is
+# there starts with ws-setup's own first line. Anything else under that
+# name, or behind a link of that name, was not written by ws-setup and is
+# not replaced.
+gen_replaceable() {
+  local first=""
+  [[ -e $gen ]] || return 0
+  [[ -f $gen && -r $gen ]] || return 1
+  [[ -s $gen ]] || return 0
+  IFS= read -r first <"$gen" || true
+  [[ $first == "$gen_head" ]]
+}
+
+# sha256 of stdin, as one word.
+sum_of() { local h; h=$(sha256sum) || return 1; printf '%s\n' "${h%% *}"; }
+
+# Is the generated file a plain file, in its place, holding exactly what
+# ws-setup writes (window drop on or off)? Only then is it deleted.
+gen_is_ours() {
+  local have
+  [[ -f $gen && ! -L $gen && -r $gen ]] || return 1
+  have=$(sum_of <"$gen") && [[ -n $have ]] || return 1
+  [[ $have == "$(drop=1 generated | sum_of)" || $have == "$(drop=0 generated | sum_of)" ]]
+}
+
+not_ours="holds something ws-setup didn't write (its first line isn't ws-setup's), so it was not replaced. Move it away and try again"
+
 write_gen() {
   local tmp rc=1
+  if ! gen_replaceable; then
+    fail_why="$gen $not_ours"
+    return 1
+  fi
   tmp=$(mktemp) || return 1
   if generated >"$tmp" && [[ -s $tmp ]]; then
     put "$gen" <"$tmp"
@@ -843,6 +895,9 @@ write_gen() {
 write_state() {
   local tmp rc=1
   mkdir -p -- "$state_dir" || return 1
+  # ws-setup's own file: never written through a link, and only over a
+  # plain file.
+  [[ ! -L $state && ( ! -e $state || -f $state ) ]] || return 1
   tmp=$(mktemp) || return 1
   if jq -cn --argjson drop "$([[ $drop == 1 ]] && echo true || echo false)" \
       --argjson auto "$([[ $1 == 1 ]] && echo true || echo false)" \
@@ -867,13 +922,13 @@ EOF
 # Is the hook file the one ws-setup writes, word for word? One that was
 # edited is the user's: it is neither replaced nor deleted.
 hook_is_ours() {
-  [[ -f $hook ]] && cmp -s -- "$hook" <(hook_text)
+  [[ -f $hook && ! -L $hook && -r $hook ]] && [[ $(sum_of <"$hook") == "$(hook_text | sum_of)" ]]
 }
 
 install_hook() {
   mkdir -p -- "${hook%/*}" || return 1
-  if [[ -e $hook ]] && ! hook_is_ours; then
-    hook_note="The post-update hook was edited, so it was left as it is: $hook"
+  if [[ -e $hook || -L $hook ]] && ! hook_is_ours; then
+    hook_note="The post-update hook was edited (or is a link), so it was left as it is: $hook"
     return 0
   fi
   hook_text | put "$hook" || return 1
@@ -884,7 +939,7 @@ install_hook() {
 drop_hook() {
   [[ -e $hook || -L $hook ]] || return 0
   if ! hook_is_ours; then
-    hook_note="The post-update hook was edited, so it was left in place; delete it yourself if you don't want it: $hook"
+    hook_note="The post-update hook was edited (or is a link), so it was left in place; delete it yourself if you don't want it: $hook"
     return 0
   fi
   rm -f -- "${hook:?}"
@@ -934,6 +989,7 @@ do_install() {
   preflight
   snapshot "$main" "$input" "$bindings" "$gen" ||
     { drop_copies; die "Couldn't make a verified backup of your Hyprland config in $backup_dir; nothing changed."; }
+  gen_replaceable || { drop_copies; die "$gen $not_ours. Nothing changed."; }
   tx_begin
   if ! { strip_legacy && stock_gesture_off && write_gen && add_loader; }; then
     undo_and_exit "${fail_why:-A config file could not be written}"
@@ -973,6 +1029,7 @@ do_set_drop() {
   preflight
   snapshot "$gen" ||
     { drop_copies; die "Couldn't make a verified backup of $gen in $backup_dir; nothing changed."; }
+  gen_replaceable || { drop_copies; die "$gen $not_ours. Nothing changed."; }
   tx_begin
   write_gen || undo_and_exit "The generated file couldn't be written"
   confirm "$(want_live)" || undo_and_exit "$(why_unconfirmed $?)"
@@ -988,25 +1045,52 @@ do_set_drop() {
   say "Window drop $([[ $drop == 1 ]] && echo on || echo off)."
 }
 
-# Take the generated file away. Through a link it is the file behind it
-# that goes, so putting it back (a failed run) finds the link still there.
+# Take the generated file away, if it is ws-setup's to take: a plain file
+# in its place that holds exactly what ws-setup writes. A link is never
+# followed and never deleted (what it points at may be the copy a
+# dotfiles setup keeps), and a file that holds anything else was edited
+# and is the user's. Both stay as they are and are named in gen_left;
+# with the loader line gone, nothing loads them.
+gen_left=""
 remove_gen() {
-  local target
-  target=$(real "$gen") && [[ -n $target ]] || return 1
+  [[ -e $gen || -L $gen ]] || return 0
+  if [[ -L $gen ]]; then
+    gen_left="$gen is a link, so neither it nor what it points at was deleted"
+    return 0
+  fi
+  # A folder on the way to it that is a link (the whole Hyprland config,
+  # or ~/.config, kept elsewhere): where the file really is differs from
+  # where it is named. If that can't be told, it counts as linked.
+  local named really
+  named=$(realpath -m -s -- "$gen" 2>/dev/null) && really=$(realpath -m -- "$gen" 2>/dev/null) &&
+    [[ -n $named && $named == "$really" ]] || {
+      gen_left="$gen is in a folder reached through a link (kept elsewhere), so it was not deleted from there"
+      return 0
+    }
+  if ! gen_is_ours; then
+    gen_left="$gen isn't exactly the file ws-setup writes (it was edited, or isn't a plain file), so it was not deleted"
+    gen_replaceable && gen_left+=". A later Install would replace it, keeping a copy in $backup_dir"
+    return 0
+  fi
   if ! untouched "$gen"; then
     fail_why="$gen was changed by something else while ws-setup was running; it was left as it is"
     return 1
   fi
-  rm -f -- "${target:?}"
-  [[ ! -e $target ]] || return 1
-  tx_known[$target]=absent
+  rm -f -- "${gen:?}"
+  [[ ! -e $gen ]] || return 1
+  tx_known[$gen]=absent
 }
 
 do_remove() {
   # Errors that are already there must not stop the way out; new ones do.
   old_errors_ok=1
   preflight
-  snapshot "$main" "$input" "$bindings" "$gen" ||
+  # The generated file is copied only where remove may delete it: a link
+  # or anything that isn't a plain file is not touched, so it needs no
+  # copy and can't stop the way out.
+  local files=("$main" "$input" "$bindings")
+  [[ -f $gen && ! -L $gen && -r $gen ]] && files+=("$gen")
+  snapshot "${files[@]}" ||
     { drop_copies; die "Couldn't make a verified backup of your Hyprland config in $backup_dir; nothing changed."; }
   tx_begin
   if ! { strip_legacy lenient && remove_loader && stock_gesture_on && remove_gen; }; then
@@ -1016,9 +1100,7 @@ do_remove() {
   [[ $legacy_left == *"$bindings"* ]] && keys_kept=1
   confirm removed || undo_and_exit "$(why_unconfirmed $?)"
   tx_end
-  # Confirmed: a link that pointed at the generated file, the hook and the
-  # remembered options go too.
-  [[ -L $gen ]] && rm -f -- "${gen:?}"
+  # Confirmed: the hook and the remembered options go too.
   local hook_gone=1
   drop_hook || hook_gone=0
   rm -f -- "${state:?}"
@@ -1027,7 +1109,9 @@ do_remove() {
     die "The integration is removed and Hyprland confirmed it, but $hook or $state couldn't be deleted." 5
   fi
   [[ -n $hook_note ]] && say "$hook_note"
-  log "removed${legacy_left:+ (changed README snippet left in: $legacy_left)}"
+  log "removed${legacy_left:+ (changed README snippet left in: $legacy_left)}${gen_left:+ ($gen_left)}"
+  [[ -n $gen_left ]] &&
+    say "Left alone: $gen_left. Nothing loads it any more; delete it yourself if you don't want it."
   [[ -n $legacy_left ]] &&
     say "Left alone, because they were changed since they were pasted: the old HUD Workspaces lines in $legacy_left. Delete them yourself if you don't want them."
   if [[ -f $input ]] && ! stock_gesture_active && grep -qxF -- "-- $stock_gesture" "$input"; then

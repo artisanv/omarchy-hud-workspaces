@@ -106,14 +106,14 @@ do_backup() {
     # A checked copy first: without it the backup that still has the named
     # cards is left alone rather than overwritten.
     tmp=$(mktemp "$dir/.before-reset.XXXXXX") || { log "backup: couldn't keep the named cards aside; latest.json left as it is"; return 0; }
-    if ! cp -f -- "$dir/latest.json" "$tmp" || ! cmp -s -- "$dir/latest.json" "$tmp" || ! mv -f -- "$tmp" "$dir/before-reset.json"; then
+    if ! cp -f -- "$dir/latest.json" "$tmp" || ! cmp -s -- "$dir/latest.json" "$tmp" || ! mv -f -T -- "$tmp" "$dir/before-reset.json"; then
       rm -f -- "${tmp:?}"
       log "backup: couldn't keep the named cards aside; latest.json left as it is"
       return 0
     fi
   fi
   tmp=$(mktemp "$dir/.latest.XXXXXX") || { log "backup: no temporary file in $dir"; return 0; }
-  if ! printf '%s\n' "$s" >"$tmp" || ! mv -f -- "$tmp" "$dir/latest.json"; then
+  if ! printf '%s\n' "$s" >"$tmp" || ! mv -f -T -- "$tmp" "$dir/latest.json"; then
     rm -f -- "${tmp:?}"
     log "backup: latest.json couldn't be written"
     return 0
@@ -121,7 +121,12 @@ do_backup() {
   # The daily copy only takes customised states, so a wiped entry that
   # still gets written to can't push the last good copy out.
   if rich <<<"$s"; then
-    cp -f -- "$dir/latest.json" "$dir/$(date +%F).json"
+    # Put in place by a rename, so a link of that name is replaced, not
+    # written through.
+    rm -f -- "$dir"/.daily.??????
+    if tmp=$(mktemp "$dir/.daily.XXXXXX"); then
+      cp -f -- "$dir/latest.json" "$tmp" && mv -f -T -- "$tmp" "$dir/$(date +%F).json" || rm -f -- "${tmp:?}"
+    fi
     ls -1 -- "$dir" | grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}\.json$' | sort -r | tail -n +15 |
       while read -r old; do rm -f -- "$dir/$old"; done
   fi
@@ -131,7 +136,22 @@ do_export() {
   local out=${1:-$HOME/hud-workspaces-settings-$(date +%F).json} e
   e=$(entry) || true
   [[ -n $e ]] || { echo "HUD Workspaces isn't on the bar (no entry in $cfg)" >&2; exit 1; }
-  settings_of <<<"$e" | jq . >"$out" || exit 1
+  # Never through a link, and never over something that isn't a file.
+  if [[ -L $out || ( -e $out && ! -f $out ) ]]; then
+    echo "$out is a link or not a plain file, so nothing was written there. Give another file name." >&2
+    exit 1
+  fi
+  # Written beside it and renamed into place: the export is readable by
+  # you only, whatever was there under that name before.
+  local d=. tmp
+  [[ $out == */* ]] && d=${out%/*}
+  # (mktmp: it goes when the run ends, however it ends.)
+  mktmp "${d:-/}/.hud-export.XXXXXX" || { echo "Couldn't write in ${d:-/}" >&2; exit 1; }
+  tmp=$REPLY
+  if ! settings_of <<<"$e" | jq . >"$tmp" || [[ ! -s $tmp ]] || ! mv -f -T -- "$tmp" "$out"; then
+    rm -f -- "${tmp:?}"
+    exit 1
+  fi
   echo "$out"
 }
 
@@ -167,7 +187,7 @@ write_settings() {
   local n replace=false how=${1:-} target
   # Not local: the trap runs when the subshell ends, after this returned.
   ws_vals="" ws_tmp=""
-  trap 'rm -f -- ${ws_vals:+"$ws_vals"} ${ws_tmp:+"$ws_tmp"}' EXIT
+  trap 'rm -f -- ${ws_vals:+"$ws_vals"} ${ws_tmp:+"$ws_tmp"}; [[ -z $ws_tmp || -e $ws_tmp ]] || rm -f -- "${outside:?}"' EXIT
   trap 'exit 130' INT TERM HUP
   [[ $how == replace ]] && replace=true
   [[ -n $(entry) ]] || { echo "Add HUD Workspaces to the bar first" >&2; return 1; }
@@ -176,8 +196,13 @@ write_settings() {
   target=$cfg
   [[ -L $cfg ]] && target=$(readlink -f -- "$cfg")
   [[ -n $target ]] || return 1
-  ws_vals=$(mktemp "${target%/*}/.hud-settings.XXXXXX") || return 1
-  ws_tmp=$(mktemp "${target%/*}/.shell.json.XXXXXX") || return 1
+  # The values wait in this script's own folder. The new shell.json has
+  # to be made beside the old one to take its place in one step: that is
+  # the only file made outside the folder, and its name is written down
+  # (see take_lock) so that it is never looked for by pattern.
+  ws_vals=$(mktemp "$dir/.vals.XXXXXX") || return 1
+  ws_tmp=$(mktemp "${target%/*}/.hud-workspaces-shell.XXXXXX") || return 1
+  printf '%s\n' "$ws_tmp" >>"$outside" || return 1
   # Nothing is written unless the input really was a settings object.
   case $how in
     replace|restore) settings_of >"$ws_vals" || return 1 ;;
@@ -198,7 +223,7 @@ write_settings() {
         and (($replace | not) or (($e | with_entries(select(.key as $k | $known | has($k)))) == $s[0]))' \
     "$ws_tmp" >/dev/null 2>&1 || return 1
   chmod --reference="$target" -- "$ws_tmp" 2>/dev/null
-  mv -f -- "$ws_tmp" "$target" || return 1
+  mv -f -T -- "$ws_tmp" "$target" || return 1
   echo "$n"
 }
 
@@ -213,6 +238,8 @@ write_settings() {
 # puts back exactly what the copy holds (no key is filtered out) and the
 # result is checked against it before it is written.
 undo_file=$dir/before-import.json
+# The names of temporary files made beside shell.json, one per line.
+outside=$dir/.outside
 
 tmp_files=()   # this run's temporary files, removed when it ends
 imp_stage=""   # committed = undo copy in, settings not replaced yet; written
@@ -248,7 +275,7 @@ on_exit() {
   # did change, the new copy is the right one and stays.)
   if [[ $imp_stage == committed && -n $imp_cur ]] && same_as_now "$imp_cur"; then
     if [[ -n $imp_prev ]]; then
-      [[ -f $imp_prev ]] && mv -f -- "$imp_prev" "$undo_file"
+      [[ -f $imp_prev ]] && mv -f -T -- "$imp_prev" "$undo_file"
     else
       rm -f -- "${undo_file:?}"
     fi
@@ -272,17 +299,26 @@ take_lock() {
   # Nothing else of ours is running now, so files of these names were
   # left by a run that was killed outright. If that run got as far as its
   # undo copy but not to the settings, the copy from before it is put back.
-  local t prev cfgdir
+  local t prev
   prev=$(ls -1t -- "$dir"/.undo-prev.?????? 2>/dev/null | head -n 1)
   if [[ -n $prev && -f $prev && -f $undo_file ]] && t=$(mktemp "$dir/.check.XXXXXX"); then
-    undo_settings "$undo_file" >"$t" && same_as_now "$t" && mv -f -- "$prev" "$undo_file"
+    undo_settings "$undo_file" >"$t" && same_as_now "$t" && mv -f -T -- "$prev" "$undo_file"
     rm -f -- "${t:?}"
   fi
   rm -f -- "$dir"/.import.?????? "$dir"/.current.?????? "$dir"/.undo-new.?????? "$dir"/.undo-prev.?????? \
-    "$dir"/.undo.?????? "$dir"/.check.??????
-  cfgdir=$cfg
-  [[ -L $cfg ]] && cfgdir=$(readlink -f -- "$cfg")
-  [[ -n $cfgdir ]] && rm -f -- "${cfgdir%/*}"/.hud-settings.?????? "${cfgdir%/*}"/.shell.json.??????
+    "$dir"/.undo.?????? "$dir"/.check.?????? "$dir"/.vals.??????
+  # Outside this folder nothing is deleted by pattern: the folder
+  # shell.json lives in holds other things (and may be a dotfiles
+  # folder). A killed run's temporary file there is deleted by the exact
+  # name that run wrote down, and only while it is still a plain file of
+  # yours with a name this script gives.
+  if [[ -f $outside && ! -L $outside ]]; then
+    while IFS= read -r t; do
+      [[ ${t##*/} =~ ^\.hud-workspaces-shell\.[A-Za-z0-9]{6}$ && $t == /* && -f $t && ! -L $t && -O $t ]] &&
+        rm -f -- "${t:?}"
+    done <"$outside"
+  fi
+  rm -f -- "${outside:?}"
   return 0
 }
 
@@ -360,7 +396,7 @@ do_import() {
   # Commit it, then read it back: it must be this change's copy and hold
   # exactly what is there now. Only then is anything replaced.
   imp_cur=$cur
-  mv -f -- "$new" "$undo_file" ||
+  mv -f -T -- "$new" "$undo_file" ||
     imp_fail "the undo copy couldn't be committed, nothing changed" "Couldn't keep a copy of your current settings; nothing was changed."
   imp_stage=committed
   jq -e --arg id "$tag" --slurpfile s "$cur" '.hudUndo == 1 and .for == $id and .settings == $s[0]' "$undo_file" >/dev/null 2>&1 ||

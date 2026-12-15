@@ -4,19 +4,23 @@
 #   ws-room capture <workspace>
 #       print the apps on a workspace as JSON: [{class, title, argv, cwd}],
 #       left-to-right, top-to-bottom
-#   ws-room launch <workspace> <apps-json>
-#       switch to the workspace and start each app there; windows that open
+#   ws-room launch <workspace> -
+#       switch to the workspace and start each app there (the apps as one
+#       line of JSON on stdin, here and below); windows that open
 #       elsewhere (apps that hand off to an already running copy, like
 #       Firefox) are moved onto it as they appear
 #   ws-room capture-deck <workspace>...
 #       the same for several workspaces at once: {"<workspace>": [apps]}
-#   ws-room launch-deck <rooms-json>
+#   ws-room launch-deck -
 #       open several rooms at once (a profile): [{ws, apps}], up to 10;
 #       switches to the first one
-#   ws-room check <apps-json>
+#   ws-room spawn <file>
+#       used by launch only: become the app described in a private file
+#       that launch wrote (see start_app)
+#   ws-room check -
 #       print the command each app would be started with, one per line,
 #       or "skip" (nothing is started)
-#   ws-room preview <rooms-json>
+#   ws-room preview -
 #       for the same rooms launch-deck takes, print what it would run and
 #       start nothing: [{"apps": [{"run": "<command>", "cwd": "<folder>",
 #       "saved": "<the command as it was saved>", "savedCwd": "<the folder
@@ -43,9 +47,9 @@
 # apps that couldn't be, windows that never showed up).
 #
 # Rooms are stored commands, so they are treated as data: each app is an
-# argv list (never a shell string), every element is quoted when the app is
-# started, the program must exist, and `flatpak run` only takes a plain app
-# id. Rooms saved before 1.15 stored a shell string in `cmd`; it is split
+# argv list (never a shell string) that is handed to the app word for word
+# (no shell reads it), the program must exist, and `flatpak run` only takes
+# a plain app id. Rooms saved before 1.15 stored a shell string in `cmd`; it is split
 # into words without running anything (python shlex) and then checked the
 # same way.
 #
@@ -62,47 +66,82 @@ log() {
 }
 
 # Room data (folders, titles, commands) never goes on a command line, where
-# other local users could read it in `ps`: it is read from stdin, turned
-# into JSON with builtins + jq reading stdin, and sent to Hyprland over its
-# socket rather than as `hyprctl` arguments.
+# other local users could read it in `ps`: it is read from stdin, handled
+# with shell builtins and turned into JSON by jq reading stdin (never
+# --arg). Hyprland is not handed it either: an app's folder and command
+# are written to a private file, and Hyprland is asked to start
+# `ws-room spawn <that file>`, which reads the file, deletes it and
+# becomes the app. The one place a room's data does appear is the app
+# itself, once it is running.
+
+# Strings as one JSON list, read by jq from stdin (a shell string can't
+# hold the NUL that separates them).
+jlist() { printf '%s\0' "$@" | jq -cRs 'split("\u0000") | .[:-1]'; }
 
 # A string as a JSON string literal.
 jstr() { printf '%s' "$1" | jq -Rs .; }
 
-# Send one request to Hyprland's socket (the request on stdin, like
-# `hyprctl` would send it: "/eval <lua>", "/dispatch <lua>").
-hypr_send() {
-  if ! command -v python3 >/dev/null 2>&1; then
-    # Without python3 the request has to go through hyprctl's arguments.
-    log "python3 not found: using hyprctl (room commands visible in ps)"
-    local req
-    req=$(cat)
-    local verb=${req%% *}
-    hyprctl "${verb#/}" "${req#* }" >/dev/null
-    return
-  fi
-  python3 -I -c '
-import os, socket, sys
-path = os.path.join(os.environ.get("XDG_RUNTIME_DIR", ""), "hypr",
-                    os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", ""), ".socket.sock")
-s = socket.socket(socket.AF_UNIX)
-s.connect(path)
-s.sendall(sys.stdin.buffer.read())
-s.shutdown(socket.SHUT_WR)
-out = b""
-while True:
-    b = s.recv(65536)
-    if not b:
-        break
-    out += b
-sys.exit(0 if out.strip() == b"ok" else 1)'
+# The folder this script keeps its private files in: yours alone
+# ($XDG_RUNTIME_DIR/hud-workspaces, mode 700), never a link. Prints it;
+# fails when there is no such place.
+private_dir() {
+  local dir=${XDG_RUNTIME_DIR:-}
+  [[ -n $dir && -d $dir && -O $dir ]] || return 1
+  dir=$dir/hud-workspaces
+  ( umask 077; mkdir -p -- "$dir" ) 2>/dev/null
+  [[ -d $dir && ! -L $dir && -O $dir ]] && chmod 700 -- "$dir" 2>/dev/null || return 1
+  printf '%s' "$dir"
 }
 
-# The JSON argument of launch/launch-deck/check: "-" (or nothing) reads one
-# line from stdin, which is what the widget does.
+# start_app <workspace> <folder> <command word>...: have Hyprland start
+# an app on a workspace. What Hyprland runs (and what `ps` shows until
+# the app has started) is `ws-room spawn <file>`: the folder and the
+# command are in that file, which only you can read. 0 = Hyprland took it.
+start_app() {
+  local to=$1 f out line
+  shift
+  f=$(umask 077; mktemp "$spawn_dir/spawn.XXXXXX" 2>/dev/null) || return 1
+  if printf '%s\0' "$@" >"$f"; then
+    line="exec $(printf '%q' "$here/ws-room") spawn $(printf '%q' "$f")"
+    out=$(hyprctl eval "hl.exec_cmd($(lua_str "$line"), { workspace = $(lua_str "$to silent") })" 2>/dev/null) &&
+      [[ ${out//[[:space:]]/} == ok ]] && return 0
+  fi
+  rm -f -- "${f:?}"
+  return 1
+}
+
+# spawn <file>: become the app a file written by start_app describes
+# (its folder, then its command, NUL-separated). Only a file of that
+# name in the private folder is taken, and it is deleted before the app
+# starts.
+spawn() {
+  local f=${1:-} dir words=()
+  dir=$(private_dir) || { log "spawn: no private folder"; exit 1; }
+  if [[ ${f%/*} != "$dir" || ! ${f##*/} =~ ^spawn\.[A-Za-z0-9]{6}$ || ! -f $f || -L $f || ! -O $f ]]; then
+    log "spawn: not a file ws-room wrote, nothing started"
+    exit 1
+  fi
+  mapfile -d '' -t words <"$f"
+  rm -f -- "${f:?}"
+  (( ${#words[@]} >= 2 )) && [[ -n ${words[1]} ]] || { log "spawn: nothing to start"; exit 1; }
+  cd -- "${words[0]}" 2>/dev/null || { log "spawn: the app's folder is gone, nothing started"; exit 1; }
+  # Carry on if the app can't be started, so the log says so.
+  shopt -s execfail
+  exec -- "${words[@]:1}"
+  log "spawn: ${words[1]##*/} couldn't be started"
+  exit 127
+}
+
+# The JSON of launch/launch-deck/check/preview: one line on stdin ("-", or
+# nothing, in its place on the command line). It is not taken as an
+# argument: a room given that way would be readable in `ps`.
 json_arg() {
   local v=${1:--}
-  if [[ $v == - ]]; then IFS= read -r v || [[ -n $v ]] || v='[]'; fi
+  if [[ $v != - ]]; then
+    echo "ws-room: the JSON is read from stdin (use - in its place), not taken as an argument" >&2
+    exit 2
+  fi
+  IFS= read -r v || [[ -n $v ]] || v='[]'
   printf '%s' "$v"
 }
 
@@ -181,7 +220,12 @@ nautilus_folders() {
 folder_title() {
   [[ $1 == "$HOME" ]] && { echo Home; return; }
   [[ $1 == / ]] && { echo /; return; }
-  basename -- "$1"
+  # The last part of the path, worked out here: the path is not handed
+  # to another program.
+  local p=$1
+  while [[ $p == */ && $p != / ]]; do p=${p%/}; done
+  [[ $p == / ]] && { echo /; return; }
+  printf '%s\n' "${p##*/}"
 }
 
 # File managers this knows how to hand a folder to (`<program> <folder>`),
@@ -218,9 +262,9 @@ desktop_argv() {
     [[ -d $d ]] || continue
     f=""
     [[ -f $d/$class.desktop ]] && f=$d/$class.desktop
-    [[ -n $f ]] || f=$(grep -lsxF -- "StartupWMClass=$class" "$d"/*.desktop 2>/dev/null | head -1)
+    [[ -n $f ]] || f=$(grep -lsxFf <(printf 'StartupWMClass=%s\n' "$class") -- "$d"/*.desktop 2>/dev/null | head -1)
     [[ -n $f ]] || continue
-    line=$(awk '/^\[/ { main = ($0 == "[Desktop Entry]") } main && /^Exec=/ { sub(/^Exec=/, ""); print; exit }' "$f")
+    line=$(awk '/^\[/ { main = ($0 == "[Desktop Entry]") } main && /^Exec=/ { sub(/^Exec=/, ""); print; exit }' <"$f")
     [[ -n $line ]] || continue
     printf '%s' "${line:0:$max_arg}" | python3 -I -c '
 import json, shlex, sys
@@ -368,8 +412,8 @@ capture() {
 }
 
 # Lua string literal: backslash, quote and line breaks escaped, other
-# control characters dropped. The one escaper for everything sent to
-# Hyprland (eval over its socket) from here.
+# control characters dropped. The one escaper for everything handed to
+# Hyprland from here.
 lua_str() {
   local s=${1//\\/\\\\}
   s=${s//\"/\\\"}
@@ -425,7 +469,7 @@ app_argv() {
     [[ -d $dir ]] || dir=$(jq -r --argjson i "$i" '.[$i].cwd // "" | strings' <<<"$apps")
     [[ -d $dir ]] || dir=$HOME
     log "launch $ws: ${prog##*/} isn't installed, folder opened with $fm instead"
-    argv=$(jq -cn --arg fm "$fm" --arg dir "$dir" '[$fm, $dir]')
+    argv=$(jlist "$fm" "$dir")
     prog=$fm
   fi
   if [[ ${prog##*/} == flatpak ]]; then
@@ -446,7 +490,7 @@ app_cwd() {
 # Start the apps of one or more rooms, each on its own workspace:
 # $1 = [{ws, apps}]. Switches to the first room's workspace.
 launch_rooms() {
-  local rooms=$1 nrooms r n i cwd class full arg argv saved
+  local rooms=$1 nrooms r n i cwd class argv saved spawn_dir
   local started=0 skipped=0 late=0
   nrooms=$(jq 'if type == "array" then length else error end' <<<"$rooms" 2>/dev/null) ||
     { log "launch: rooms are not a list"; exit 1; }
@@ -455,6 +499,14 @@ launch_rooms() {
   ws=$(jq -r '.[0].ws' <<<"$rooms")
   [[ $ws =~ ^[0-9]+$ ]] || { log "launch: bad workspace '$ws'"; exit 1; }
   "$here/ws-step" goto "$ws"
+  # Where the apps' folders and commands wait for Hyprland. Files a start
+  # that never happened left there (older than two minutes) go first.
+  if spawn_dir=$(private_dir); then
+    find "$spawn_dir" -maxdepth 1 -type f -name 'spawn.??????' -mmin +2 -delete 2>/dev/null
+  else
+    spawn_dir=""
+    log "launch: no private folder in \$XDG_RUNTIME_DIR, so nothing can be started"
+  fi
 
   local before
   before=$(hyprctl clients -j | jq -c '[.[].address]')
@@ -478,17 +530,15 @@ launch_rooms() {
       if [[ ${argv[0]##*/} =~ $file_managers && ${saved##*/} =~ $file_managers && ${argv[0]##*/} != "${saved##*/}" ]]; then
         class=$(fm_class "${argv[0]##*/}")
       fi
-      # Every word quoted: nothing from the room is read as shell syntax.
-      full="cd $(printf '%q' "$cwd") && exec"
-      for arg in "${argv[@]}"; do full+=" $(printf '%q' "$arg")"; done
-      # The rule places apps whose window belongs to the started process;
-      # the watcher below catches the rest.
-      if printf '/eval hl.exec_cmd(%s, { workspace = %s })' "$(lua_str "$full")" "$(lua_str "$ws silent")" | hypr_send; then
+      # The rule places apps whose window belongs to the started process
+      # (ws-room spawn becomes the app, so that is the app itself); the
+      # watcher below catches the rest.
+      if [[ -n $spawn_dir ]] && start_app "$ws" "$cwd" "${argv[@]}"; then
         started=$(( started + 1 ))
         [[ -n $class ]] && want+=("$class")
       else
         skipped=$(( skipped + 1 ))
-        log "launch $ws: Hyprland refused to start ${argv[0]##*/}"
+        [[ -n $spawn_dir ]] && log "launch $ws: Hyprland refused to start ${argv[0]##*/}"
       fi
     done
     (( ${#want[@]} )) || continue
@@ -541,7 +591,9 @@ summary() { printf '{"started":%d,"skipped":%d,"late":%d}\n' "$1" "$2" "$3"; }
 
 launch() {
   local list
-  list=$(json_arg "${3:-}" | jq -cR --argjson ws "$ws" '[{ws: $ws, apps: (try fromjson catch null)}]')
+  local apps_json
+  apps_json=$(json_arg "${3:-}") || exit 2
+  list=$(printf '%s' "$apps_json" | jq -cR --argjson ws "$ws" '[{ws: $ws, apps: (try fromjson catch null)}]')
   launch_rooms "$list"
 }
 
@@ -574,7 +626,7 @@ check() {
 # command whole, and nothing started. Same rooms, same order, same limits
 # (10 rooms, $max_apps apps) and the same app_argv as the launch itself.
 preview() {
-  local rooms=$1 nrooms r n i argv arg run saved sargv scwd via out='[]' list
+  local rooms=$1 nrooms r n i argv arg run saved sargv scwd via out=() list
   nrooms=$(jq 'if type == "array" then length else error end' <<<"$rooms" 2>/dev/null) ||
     { echo "rooms are not a list" >&2; exit 1; }
   (( nrooms > 10 )) && nrooms=10
@@ -582,7 +634,7 @@ preview() {
     apps=$(jq -c --argjson r "$r" '.[$r].apps // []' <<<"$rooms")
     n=$(jq 'if type == "array" then length else error end' <<<"$apps" 2>/dev/null) || { apps='[]'; n=0; }
     (( n > max_apps )) && n=$max_apps
-    list='[]'
+    list=()
     for (( i = 0; i < n; i++ )); do
       mapfile -d '' -t argv < <(app_argv "$i")
       run=""
@@ -616,20 +668,23 @@ preview() {
         [[ ${via,,} == electron* ]] && via=""
       fi
       sargv=()
-      list=$(jq -c --arg run "$run" --arg cwd "$(app_cwd "$i")" --arg saved "$saved" --arg scwd "$scwd" --arg via "$via" \
-        '. + [{run: $run, cwd: $cwd, saved: $saved, savedCwd: $scwd, via: $via}]' <<<"$list") || exit 1
+      # Through stdin, like everything else here: commands and folders
+      # are not handed to jq as arguments.
+      list+=("$(jlist "$run" "$(app_cwd "$i")" "$saved" "$scwd" "$via" |
+        jq -c '{run: .[0], cwd: .[1], saved: .[2], savedCwd: .[3], via: .[4]}')") || exit 1
     done
-    out=$(jq -c --argjson apps "$list" '. + [{apps: $apps}]' <<<"$out") || exit 1
+    out+=("$(printf '%s\n' ${list[@]+"${list[@]}"} | jq -cs '{apps: .}')") || exit 1
   done
-  printf '%s\n' "$out"
+  printf '%s\n' ${out[@]+"${out[@]}"} | jq -cs .
 }
 
 case $mode in
-  check) ws=-; check "$(json_arg "${2:-}")" ;;
-  preview) ws=preview; preview "$(json_arg "${2:-}")" ;;
+  check) ws=-; in=$(json_arg "${2:-}") || exit 2; check "$in" ;;
+  preview) ws=preview; in=$(json_arg "${2:-}") || exit 2; preview "$in" ;;
   capture) [[ $ws =~ ^[0-9]+$ ]] || { echo '[]'; exit 1; }; capture ;;
   capture-deck) shift; capture_deck "$@" ;;
   launch) [[ $ws =~ ^[0-9]+$ ]] || { log "launch: bad workspace '$ws'"; exit 1; }; launch "$@" ;;
-  launch-deck) launch_rooms "$(json_arg "${2:-}")" ;;
-  *) echo "usage: ws-room capture <ws> | capture-deck <ws>... | launch <ws> <apps-json> | launch-deck <rooms-json> | check <apps-json> | preview <rooms-json>" >&2; exit 2 ;;
+  launch-deck) in=$(json_arg "${2:-}") || exit 2; launch_rooms "$in" ;;
+  spawn) spawn "${2:-}" ;;
+  *) echo "usage: ws-room capture <ws> | capture-deck <ws>... | launch <ws> - | launch-deck - | check - | preview -   (the JSON on stdin)" >&2; exit 2 ;;
 esac

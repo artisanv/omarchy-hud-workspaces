@@ -94,7 +94,7 @@ ck=$(jq -cn '[{argv:["myapp","--title=a b"]}]' | PATH=$tmp/pbin:$PATH XDG_STATE_
 eq "preview: same words as the launch" "$(eval "printf '%s|' $ck")" "$(eval "printf '%s|' $(jq -r '.[0].apps[0].run' <<<"$pv" | cut -d' ' -f1-3 | sed "s/ x*\$//")")"
 
 echo "ws-room check"
-check() { "$src/ws-room" check "$1"; }
+check() { printf '%s\n' "$1" | "$src/ws-room" check -; }
 eq "argv kept, quoted"        "$(check '[{"argv":["gnome-terminal","--working-directory=/tmp/a b"]}]')" 'gnome-terminal --working-directory=/tmp/a\ b'
 eq "legacy cmd split"         "$(check '[{"cmd":"gnome-terminal --working-directory=/tmp/a\\ b"}]')" 'gnome-terminal --working-directory=/tmp/a\ b'
 eq "shell syntax not run"     "$(check '[{"cmd":"$(touch '"$tmp"'/pwned)"}]')" skip
@@ -219,7 +219,8 @@ eq "drop off"                     "$(st .drop)" false
 [[ -e $cfg/omarchy/hooks/post-update.d/hud-workspaces.hook ]] && bad "no hook unless asked" || ok "no hook unless asked"
 setup install --auto-reapply --quiet
 [[ -x $cfg/omarchy/hooks/post-update.d/hud-workspaces.hook ]] && ok "hook with --auto-reapply" || bad "hook with --auto-reapply"
-echo '-- an update rewrote this' >"$cfg/hypr/hud_workspaces.lua"
+{ head -n 1 "$cfg/hypr/hud_workspaces.lua"; echo '-- something rewrote the rest'; } >"$tmp/gen.changed"
+cp "$tmp/gen.changed" "$cfg/hypr/hud_workspaces.lua"
 eq "detects a changed file"       "$(st .ok)" false
 setup reapply --quiet
 eq "reapply restores it"          "$(st .ok)/$(st .active)" true/true
@@ -566,7 +567,104 @@ ln -s "$tmp/dotfiles-gen.lua" "$cfg/hypr/hud_workspaces.lua"
 mark
 HUD_STUB_MODE=reload-fails-once setup remove --quiet 2>/dev/null
 [[ $? == 1 && -L $cfg/hypr/hud_workspaces.lua && -f $tmp/dotfiles-gen.lua ]] && ok "failed remove: a linked file is still a link" || bad "failed remove: a linked file is still a link"
-rm -f "$cfg/hypr/hud_workspaces.lua"; mv "$tmp/dotfiles-gen.lua" "$cfg/hypr/hud_workspaces.lua"
+# Remove never deletes through a link: the link and the file a dotfiles
+# setup keeps behind it both stay, and the run says so.
+cp "$tmp/dotfiles-gen.lua" "$tmp/dotfiles-gen.before"
+out=$(setup remove 2>&1); rc=$?
+eq "remove: a linked generated file is not followed" "$rc/$(st .installed)/$(st .active)" 0/false/true
+[[ -L $cfg/hypr/hud_workspaces.lua ]] && cmp -s "$tmp/dotfiles-gen.lua" "$tmp/dotfiles-gen.before" &&
+  ok "remove: the link and the file behind it both stay" || bad "remove: the link and the file behind it both stay"
+[[ $out == *"is a link, so neither it nor what it points at was deleted"* ]] && ok "remove: says the link was left alone" || bad "remove: says the link was left alone" "$out"
+grep -qF 'require, "hypr.hud_workspaces"' "$cfg/hypr/hyprland.lua" && bad "remove: nothing loads the file that stayed" || ok "remove: nothing loads the file that stayed"
+# A link that points nowhere, or at a folder, can't stop the way out.
+setup install --quiet; rm -f "$cfg/hypr/hud_workspaces.lua"; cp "$tmp/dotfiles-gen.lua" "$tmp/gen.keep"
+ln -s "$tmp/no/such/place.lua" "$cfg/hypr/hud_workspaces.lua"
+setup remove --quiet >/dev/null 2>&1
+eq "remove: a link that points nowhere doesn't block it" "$?/$(grep -c 'managed by ws-setup' "$cfg/hypr/hyprland.lua")/$([[ -L $cfg/hypr/hud_workspaces.lua ]] && echo link)" 0/0/link
+rm -f "$cfg/hypr/hud_workspaces.lua"; mkdir "$tmp/a-folder"; ln -s "$tmp/a-folder" "$cfg/hypr/hud_workspaces.lua"
+cp "$tmp/orig/hyprland.lua" "$tmp/main.before"; printf '\n%s\npcall(require, "hypr.hud_workspaces")\n%s\n' '-- >>> HUD Workspaces (managed by ws-setup) >>>' '-- <<< HUD Workspaces <<<' >>"$cfg/hypr/hyprland.lua"
+setup remove --quiet >/dev/null 2>&1
+eq "remove: a link to a folder doesn't block it" "$?/$(grep -c 'managed by ws-setup' "$cfg/hypr/hyprland.lua")/$([[ -L $cfg/hypr/hud_workspaces.lua && -d $tmp/a-folder ]] && echo kept)" 0/0/kept
+rm -f "$cfg/hypr/hud_workspaces.lua"; cp "$tmp/gen.keep" "$tmp/dotfiles-gen.lua"; ln -s "$tmp/dotfiles-gen.lua" "$cfg/hypr/hud_workspaces.lua"
+# The whole Hyprland folder kept elsewhere and linked: nothing is deleted
+# from it either.
+rm -f "$cfg/hypr/hud_workspaces.lua"
+setup install --quiet
+mv "$cfg/hypr" "$tmp/dot-hypr"; ln -s "$tmp/dot-hypr" "$cfg/hypr"
+out=$(setup remove 2>&1); rc=$?
+[[ -f $tmp/dot-hypr/hud_workspaces.lua || -L $tmp/dot-hypr/hud_workspaces.lua ]] && eq "remove: nothing is deleted from a linked Hyprland folder" "$rc/$(st .installed)" 0/false ||
+  bad "remove: nothing is deleted from a linked Hyprland folder" "$rc $out"
+[[ $out == *"is in a folder reached through a link"* ]] && ok "remove: says what it left in the linked folder" || bad "remove: says what it left in the linked folder" "$out"
+rm -f "$cfg/hypr"; mv "$tmp/dot-hypr" "$cfg/hypr"
+# The same with a link further up (the whole config folder kept elsewhere).
+setup install --quiet
+mv "$cfg" "$tmp/dot-cfg"; ln -s "$tmp/dot-cfg" "$cfg"
+out=$(setup remove 2>&1); rc=$?
+[[ -f $tmp/dot-cfg/hypr/hud_workspaces.lua && $out == *"is in a folder reached through a link"* ]] && eq "remove: nothing is deleted below a linked config folder" "$rc/$(st .installed)" 0/false ||
+  bad "remove: nothing is deleted below a linked config folder" "$rc $out"
+rm -f "$cfg"; mv "$tmp/dot-cfg" "$cfg"
+# A generated file that can't be read doesn't block the way out either.
+setup install --quiet; chmod 000 "$cfg/hypr/hud_workspaces.lua"
+setup remove --quiet >/dev/null 2>&1
+eq "remove: an unreadable generated file doesn't block it" "$?/$(grep -c 'managed by ws-setup' "$cfg/hypr/hyprland.lua")/$([[ -e $cfg/hypr/hud_workspaces.lua ]] && echo kept)" 0/0/kept
+chmod 644 "$cfg/hypr/hud_workspaces.lua"
+rm -f "$cfg/hypr/hud_workspaces.lua"; cp "$tmp/gen.keep" "$tmp/dotfiles-gen.lua"; ln -s "$tmp/dotfiles-gen.lua" "$cfg/hypr/hud_workspaces.lua"
+# The remembered options are never written through a link.
+echo 'my notes' >"$tmp/notes.txt"; rm -f "$cfg/omarchy/hud-workspaces/setup.json"; ln -s "$tmp/notes.txt" "$cfg/omarchy/hud-workspaces/setup.json"
+setup install --quiet >/dev/null 2>&1
+eq "setup.json: not written through a link (the run says so)" "$?/$(cat "$tmp/notes.txt")" "5/my notes"
+rm -f "$cfg/omarchy/hud-workspaces/setup.json"
+# Nothing ws-setup prints goes missing or gains noise when the caller
+# ignores SIGPIPE (a service does).
+eq "status: no noise with SIGPIPE ignored" "$( (trap '' PIPE; setup status 2>&1 >/dev/null) )" ""
+setup remove --quiet >/dev/null 2>&1
+# Install writes through the link (it stays a link) while what is behind
+# it is ws-setup's; something else behind it is not replaced.
+setup install --quiet
+[[ -L $cfg/hypr/hud_workspaces.lua ]] && eq "install: writes through a link to its own file" "$?/$(st .ok)" 0/true || bad "install: writes through a link to its own file"
+setup remove --quiet
+printf '%s\n' '-- my own notes, kept in dotfiles' 'local mine = true' >"$tmp/dotfiles-gen.lua"
+cp "$tmp/dotfiles-gen.lua" "$tmp/dotfiles-gen.before"
+mark; n0=$(ls -1 "$bk" | wc -l)
+out=$(setup install 2>&1); rc=$?
+unchanged && cmp -s "$tmp/dotfiles-gen.lua" "$tmp/dotfiles-gen.before" && eq "install: a file behind the link that isn't ws-setup's is not replaced" "$rc/$(st .installed)" 1/false ||
+  bad "install: a file behind the link that isn't ws-setup's is not replaced" "$rc $out"
+eq "install: that refusal leaves no copies behind" "$(ls -1 "$bk" | wc -l)" "$n0"
+rm -f "$cfg/hypr/hud_workspaces.lua"
+# The same for a plain file of that name.
+cp "$tmp/dotfiles-gen.before" "$cfg/hypr/hud_workspaces.lua"
+mark
+out=$(setup install 2>&1); rc=$?
+unchanged && eq "install: a file of that name that isn't ws-setup's is not replaced" "$rc" 1 || bad "install: a file of that name that isn't ws-setup's is not replaced" "$rc $out"
+[[ $out == *"Move it away and try again. Nothing changed."* ]] && ok "install: says why and what to do" || bad "install: says why and what to do" "$out"
+# An empty file holds nothing to lose.
+: >"$cfg/hypr/hud_workspaces.lua"
+setup install --quiet
+eq "install: an empty file of that name is filled" "$?/$(st .ok)" 0/true
+# Window drop is written the same way: not over something else.
+cp "$cfg/hypr/hud_workspaces.lua" "$tmp/gen.ours"; cp "$tmp/dotfiles-gen.before" "$cfg/hypr/hud_workspaces.lua"
+mark
+setup drop off --quiet 2>/dev/null; rc=$?
+unchanged && eq "drop: a file that isn't ws-setup's is not replaced" "$rc" 1 || bad "drop: a file that isn't ws-setup's is not replaced" "$rc"
+# Remove deletes the generated file only as ws-setup wrote it: an edited
+# one stays (and nothing loads it).
+cp "$tmp/gen.changed" "$cfg/hypr/hud_workspaces.lua"
+out=$(setup remove 2>&1); rc=$?
+cmp -s "$tmp/gen.changed" "$cfg/hypr/hud_workspaces.lua" && eq "remove: an edited generated file is not deleted" "$rc/$(st .installed)" 0/false ||
+  bad "remove: an edited generated file is not deleted" "$rc $out"
+[[ $out == *"so it was not deleted. A later Install would replace it, keeping a copy in"* ]] && ok "remove: says the edited file was left alone" || bad "remove: says the edited file was left alone" "$out"
+# The post-update hook: a link is never replaced or deleted.
+setup install --quiet
+hookf=$cfg/omarchy/hooks/post-update.d/hud-workspaces.hook
+mkdir -p "${hookf%/*}"; echo '#!/bin/sh' >"$tmp/my-hook"; ln -sf "$tmp/my-hook" "$hookf"
+setup install --auto-reapply --quiet >/dev/null 2>&1
+[[ -L $hookf && $(cat "$tmp/my-hook") == '#!/bin/sh' ]] && ok "hook: a link is not written through" || bad "hook: a link is not written through"
+setup remove --quiet >/dev/null 2>&1
+[[ -L $hookf && $(cat "$tmp/my-hook") == '#!/bin/sh' ]] && ok "hook: a link is not deleted" || bad "hook: a link is not deleted"
+rm -f "$hookf"
+[[ -e $cfg/hypr/hud_workspaces.lua ]] && bad "remove: its own file, as written, is deleted" || ok "remove: its own file, as written, is deleted"
+grep -q 'rm -f -- "\${target:?}"' "$src/ws-setup" && bad "ws-setup: remove deletes nothing behind a link" || ok "ws-setup: remove deletes nothing behind a link"
+setup install --quiet
 # ws-settings keeps the settings backups in the same folder: pruning the
 # config copies must never take those.
 first_copy=$(ls -1tr "$bk" | grep -E '^hud_workspaces\.lua\.' | head -1)
@@ -625,7 +723,7 @@ mkdir -p "$tmp/fmbin" "$tmp/data/applications" "$tmp/some dir"
 printf '#!/bin/sh\nexit 0\n' >"$tmp/fmbin/folio"
 printf '#!/bin/sh\necho folio.desktop\n' >"$tmp/fmbin/xdg-mime"
 chmod +x "$tmp/fmbin/folio" "$tmp/fmbin/xdg-mime"
-fcheck() { PATH=$tmp/fmbin:$PATH XDG_DATA_HOME=$tmp/data "$src/ws-room" check "$1"; }
+fcheck() { printf '%s\n' "$1" | PATH=$tmp/fmbin:$PATH XDG_DATA_HOME=$tmp/data "$src/ws-room" check -; }
 if [[ -n $gone ]]; then
   eq "missing file manager: folder kept" "$(fcheck '[{"class":"x","argv":["'"$gone"'","--new-window","'"$tmp"'/some dir"],"cwd":"/"}]')" "folio $(printf '%q' "$tmp/some dir")"
   eq "missing file manager: cwd as the folder" "$(fcheck '[{"class":"x","argv":["'"$gone"'"],"cwd":"'"$tmp"'/some dir"}]')" "folio $(printf '%q' "$tmp/some dir")"
@@ -640,7 +738,7 @@ eq "bare runtime: odd class never looked up" "$(fcheck '[{"class":"../../x","arg
 printf '[Desktop Entry]\nExec=sh -c "unterminated %%f\n' >"$tmp/data/applications/hudtest.Bad.desktop"
 eq "bare runtime: broken entry, skipped"    "$(fcheck '[{"class":"hudtest.Bad","argv":["/nonexistent/electron43"]}]')" skip
 # Every launch ends with counts, so the widget can say what didn't open.
-deck() { PATH=$tmp/bin:$PATH "$src/ws-room" launch-deck "$1" 2>/dev/null | tail -1; }
+deck() { printf '%s\n' "$1" | PATH=$tmp/bin:$PATH "$src/ws-room" launch-deck - 2>/dev/null | tail -1; }
 eq "launch: empty deck summary"             "$(deck '[]')" '{"started":0,"skipped":0,"late":0}'
 eq "launch: skipped apps counted"           "$(deck '[{"ws":3,"apps":[{"argv":["/nonexistent/a"]},{"argv":"bad"}]}]')" '{"started":0,"skipped":2,"late":0}'
 
@@ -783,11 +881,46 @@ cp "$tmp/undo-aside2.json" "$ufile"
 # the next change puts the copy from before it back, and clears leftovers.
 bdir0=$scfg/omarchy/hud-workspaces/backups; cp "$ufile" "$bdir0/.undo-prev.abcdef"
 jq -cn --argjson s "$(jq -c 'del(.id, .lastBoot, .fitReserve)' <<<"$before")" '{hudUndo: 1, for: "killed", at: 0, settings: $s}' >"$ufile"
-: >"$bdir0/.import.zzzzzz"; : >"$scfg/omarchy/.shell.json.zzzzzz"
+# Beside shell.json only the file that run wrote down is deleted, by its
+# exact name: nothing there is deleted by pattern, a link is not followed
+# and a name this script doesn't give is not taken from the list.
+: >"$bdir0/.import.zzzzzz"; : >"$bdir0/.vals.zzzzzz"
+: >"$scfg/omarchy/.hud-workspaces-shell.zzzzzz"     # the killed run's, written down
+: >"$scfg/omarchy/.hud-workspaces-shell.yyyyyy"     # same kind of name, not written down
+: >"$scfg/omarchy/.shell.json.zzzzzz"               # someone else's temporary file
+echo keep >"$tmp/linked-away"; ln -s "$tmp/linked-away" "$scfg/omarchy/.hud-workspaces-shell.llllll"
+echo mine >"$scfg/omarchy/notes.txt"
+printf '%s\n' "$scfg/omarchy/.hud-workspaces-shell.zzzzzz" "$scfg/omarchy/.hud-workspaces-shell.llllll" \
+  "$scfg/omarchy/notes.txt" "$scfg/omarchy/shell.json" "relative/.hud-workspaces-shell.aaaaaa" >"$bdir0/.outside"
 echo '{"lastBoot":"abc"}' | ws_settings apply
 cmp -s "$tmp/undo-aside2.json" "$ufile" && ok "killed run: the earlier undo copy is put back" || bad "killed run: the earlier undo copy is put back"
-left=$(find "$bdir0" "$scfg/omarchy" -maxdepth 1 -name '.*' -type f ! -name .lock)
-[[ -z $left ]] && ok "killed run: its leftovers are cleared" || bad "killed run: its leftovers are cleared" "$left"
+left=$(find "$bdir0" -maxdepth 1 -name '.*' -type f ! -name .lock)
+[[ -z $left && ! -e $scfg/omarchy/.hud-workspaces-shell.zzzzzz ]] && ok "killed run: its leftovers are cleared" || bad "killed run: its leftovers are cleared" "$left"
+[[ -e $scfg/omarchy/.shell.json.zzzzzz && -e $scfg/omarchy/.hud-workspaces-shell.yyyyyy ]] &&
+  ok "killed run: files it didn't write down are not deleted" || bad "killed run: files it didn't write down are not deleted"
+[[ -L $scfg/omarchy/.hud-workspaces-shell.llllll && $(cat "$tmp/linked-away") == keep ]] &&
+  ok "killed run: a link on the list is not followed or deleted" || bad "killed run: a link on the list is not followed or deleted"
+[[ $(cat "$scfg/omarchy/notes.txt") == mine && -s $scfg/omarchy/shell.json ]] &&
+  ok "killed run: other names on the list are left alone" || bad "killed run: other names on the list are left alone"
+eq "killed run: the apply itself still went through" "$(jq -r '.bar.layout.left[0].lastBoot' "$scfg/omarchy/shell.json")" abc
+[[ -z $(find "$scfg/omarchy" -maxdepth 1 -name '.hud-workspaces-shell.??????' -newer "$bdir0/.lock" ! -name '*.yyyyyy' ! -name '*.llllll') && ! -e $bdir0/.outside ]] &&
+  ok "a finished change leaves no temporary file or list behind" || bad "a finished change leaves no temporary file or list behind"
+grep -qE 'rm -f[^|;&]*\$\{?(cfgdir|target)[^|;&]*\?\?\?' "$src/ws-settings" && bad "ws-settings: nothing beside shell.json is deleted by pattern" ||
+  ok "ws-settings: nothing beside shell.json is deleted by pattern"
+rm -f "$scfg/omarchy/.shell.json.zzzzzz" "$scfg/omarchy/.hud-workspaces-shell.yyyyyy" "$scfg/omarchy/.hud-workspaces-shell.llllll" "$scfg/omarchy/notes.txt"
+# Export: readable by you only whatever was there before, and never
+# through a link.
+echo old >"$tmp/exp.json"; chmod 644 "$tmp/exp.json"
+ws_settings export "$tmp/exp.json" >/dev/null
+eq "export: private even over a file that wasn't" "$(stat -c %a "$tmp/exp.json")/$(jq -r 'type' "$tmp/exp.json")" 600/object
+echo keep >"$tmp/exp-target"; ln -s "$tmp/exp-target" "$tmp/exp-link.json"
+ws_settings export "$tmp/exp-link.json" >/dev/null 2>&1
+eq "export: refuses to write through a link" "$?/$(cat "$tmp/exp-target")" 1/keep
+eq "export: leaves no temporary file" "$(find "$tmp" -maxdepth 1 -name '.hud-export.*' | wc -l)" 0
+# The daily backup replaces a link of its name instead of writing through it.
+echo keep >"$tmp/daily-target"; ln -sf "$tmp/daily-target" "$bdir0/$(date +%F).json"
+ws_settings backup
+eq "backup: the daily copy is not written through a link" "$(cat "$tmp/daily-target")/$([[ -L $bdir0/$(date +%F).json ]] && echo link || echo file)" keep/file
 # One change at a time: a second one waits for the first.
 ( flock 9; sleep 1 ) 9>>"$bdir0/.lock" &
 sleep 0.2; t0=$(date +%s%N)
@@ -979,8 +1112,121 @@ grep -q 'root.draftLoadedFor !== root.editingId) renamePopup.loadDraft()' "$src/
 
 echo "no stored data on command lines"
 for f in ws-room ws-settings; do
-  grep -qE 'omarchy bar set|hyprctl eval' "$src/$f" && bad "$f: no omarchy bar set / hyprctl eval" || ok "$f: no omarchy bar set / hyprctl eval"
+  grep -qE 'omarchy bar set' "$src/$f" && bad "$f: no omarchy bar set" || ok "$f: no omarchy bar set"
 done
+grep -q 'hyprctl eval' "$src/ws-settings" && bad "ws-settings: no hyprctl eval" || ok "ws-settings: no hyprctl eval"
+# ws-room's one `hyprctl eval` asks for `ws-room spawn <private file>`:
+# the helper's path, the file's name and the workspace, nothing of a room.
+eq "ws-room: one hyprctl eval, for the spawn line only" "$(grep -c 'hyprctl eval' "$src/ws-room")/$(grep -c 'hyprctl eval "hl.exec_cmd(\$(lua_str "\$line"), { workspace = \$(lua_str "\$to silent") })"' "$src/ws-room")" 1/1
+grep -qE 'socket|cd \$\(printf' "$src/ws-room" && bad "ws-room: no command line built for Hyprland to run" || ok "ws-room: no command line built for Hyprland to run"
+# jq is only ever given counters and fixed patterns as arguments.
+odd=$(grep -oE -- '--arg(json)? [A-Za-z_]+' "$src/ws-room" | awk '{print $2}' | sort -u | grep -vxE 'i|r|ws|max|re|k' | tr '\n' ' ')
+eq "ws-room: jq takes no room data as arguments" "$odd" ""
+grep -qE '(^|[^_a-z])basename ' "$src/ws-room" && bad "ws-room: no path handed to basename" || ok "ws-room: no path handed to basename"
+
+# What other local users could read in a process listing: every command
+# ws-room starts is recorded with its arguments while it previews, checks
+# and launches rooms whose commands and folders carry a marker.
+echo "ws-room: room data stays out of process arguments"
+wb=$tmp/wrapbin; mkdir -p "$wb" "$tmp/run2" "$tmp/SECRETDIR-marker"
+chmod 700 "$tmp/run2"
+export HUD_ARGLOG=$tmp/arglog
+for c in jq python3 grep sed awk head tail tr cat date mkdir chmod readlink basename dirname pgrep mktemp rm sleep wc sort xdg-mime gdbus flock; do
+  real=/usr/bin/$c; [[ -x $real ]] || continue
+  printf '#!/bin/bash\nprintf "%%s\\n" "%s $*" >>"$HUD_ARGLOG"\nexec %q "$@"\n' "$c" "$real" >"$wb/$c"
+done
+# Hyprland's part: it runs the line it is given with /bin/sh -c, which is
+# what a process listing would show until the app has started.
+cat >"$wb/hyprctl" <<'STUB'
+#!/bin/bash
+printf '%s\n' "hyprctl $*" >>"$HUD_ARGLOG"
+case $1 in
+  clients) echo '[]' ;;
+  eval)
+    [[ ${HUD_STUB_REFUSE:-} == 1 ]] && { echo 'error: refused'; exit 0; }
+    line=${2#hl.exec_cmd(\"}; line=${line%%\", \{ workspace*}
+    f=${line##* }
+    stat -c %a "$f" "${f%/*}" >>"$HUD_REQLOG.mode" 2>/dev/null
+    cat "$f" >>"$HUD_REQLOG" 2>/dev/null
+    printf '%s\n' "sh -c $line" >>"$HUD_ARGLOG"
+    /bin/sh -c "$line" >/dev/null 2>&1
+    echo ok ;;
+  *) echo ok ;;
+esac
+exit 0
+STUB
+cat >"$wb/myapp-hud" <<'STUB'
+#!/bin/bash
+{ pwd; printf '[%s]' "$@"; echo; } >>"$HUD_APP_OUT"
+STUB
+printf '#!/bin/sh\nexit 0\n' >"$wb/folio"
+chmod +x "$wb"/*
+export HUD_APP_OUT=$tmp/appout
+gone=""
+for fm in caja nemo pcmanfm-qt thunar dolphin; do command -v "$fm" >/dev/null || { gone=$fm; break; }; done
+secret_rooms=$(jq -cn --arg d "$tmp/SECRETDIR-marker" --arg gone "${gone:-no-such-fm-hud}" '[{ws: 3, apps: [
+  {argv: ["myapp-hud", "--token=SECRETARG-marker", "two words SECRETARG-marker"], cwd: $d},
+  {argv: [$gone, "--new-window", $d], cwd: $d},
+  {cmd: "myapp-hud \"SECRETARG-marker legacy\"", cwd: $d},
+  {argv: ["/no/such/SECRETARG-marker"], cwd: "/no/such/SECRETDIR-marker"}]}]')
+sroom() { PATH=$wb:$PATH XDG_RUNTIME_DIR=$tmp/run2 HYPRLAND_INSTANCE_SIGNATURE=none-hud XDG_DATA_HOME=$tmp/data HUD_REQLOG=$tmp/reqlog "$src/ws-room" "$@"; }
+leaks() { grep -c 'SECRET[A-Z]*-marker' "$HUD_ARGLOG" 2>/dev/null; }
+: >"$HUD_ARGLOG"
+pv=$(printf '%s\n' "$secret_rooms" | sroom preview -)
+eq "preview: still shows every command and folder in full" \
+  "$(jq -r '[.[0].apps[] | (.run + .saved + .cwd + .savedCwd)] | map(select(test("SECRET"))) | length' <<<"$pv")" 4
+(( $(wc -l <"$HUD_ARGLOG") > 20 )) && ok "preview: its commands were recorded ($(wc -l <"$HUD_ARGLOG"))" || bad "preview: its commands were recorded"
+eq "preview: no command or folder in any process's arguments" "$(leaks)" 0
+: >"$HUD_ARGLOG"
+printf '%s\n' "$(jq -c '.[0].apps' <<<"$secret_rooms")" | sroom check - >/dev/null
+eq "check: no command or folder in any process's arguments" "$(leaks)" 0
+# Rooms are not taken as arguments at all (they would show in `ps`).
+out=$(sroom check "$(jq -c '.[0].apps' <<<"$secret_rooms")" 2>&1); eq "check: JSON as an argument is refused" "$?/$out" "2/ws-room: the JSON is read from stdin (use - in its place), not taken as an argument"
+out=$(sroom preview "$secret_rooms" 2>/dev/null); eq "preview: JSON as an argument is refused" "$?/$out" "2/"
+out=$(sroom launch-deck "$secret_rooms" 2>/dev/null); eq "launch-deck: JSON as an argument is refused" "$?/$out" "2/"
+out=$(sroom launch 3 "$(jq -c '.[0].apps' <<<"$secret_rooms")" 2>/dev/null); eq "launch: JSON as an argument is refused" "$?/$out" "2/"
+# (The stand-in file manager is left out of the launches: its window
+# would be waited for.)
+secret_rooms=$(jq -c 'del(.[0].apps[1])' <<<"$secret_rooms")
+# Launch: each app's folder and command wait in a private file, and what
+# Hyprland is asked to run names that file only.
+: >"$HUD_ARGLOG"; rm -f "$tmp"/reqlog* "$HUD_APP_OUT"
+mkdir -p "$tmp/run2/hud-workspaces"; : >"$tmp/run2/hud-workspaces/spawn.oldold"; touch -d '10 minutes ago' "$tmp/run2/hud-workspaces/spawn.oldold"
+out=$(printf '%s\n' "$secret_rooms" | sroom launch-deck - 2>/dev/null | tail -1)
+eq "launch: apps are started, the missing one is counted" "$out" '{"started":2,"skipped":1,"late":0}'
+eq "launch: no command or folder in any process's arguments" "$(leaks)" 0
+grep -qE '^hyprctl eval hl\.exec_cmd\("exec [^ ]+/ws-room spawn '"$tmp"'/run2/hud-workspaces/spawn\.[A-Za-z0-9]{6}", \{ workspace = "3 silent" \}\)$' "$HUD_ARGLOG" &&
+  ok "launch: Hyprland is given the helper and the file's name only" || bad "launch: Hyprland is given the helper and the file's name only" "$(grep '^hyprctl eval' "$HUD_ARGLOG" | head -2)"
+grep -q 'SECRETARG-marker' "$tmp/reqlog" 2>/dev/null && grep -q 'SECRETDIR-marker' "$tmp/reqlog" &&
+  ok "launch: the folder and command reached the app through the file" || bad "launch: the folder and command reached the app through the file"
+eq "launch: the file and its folder are private" "$(sort -u "$tmp/reqlog.mode" 2>/dev/null | tr '\n' ' ')" "600 700 "
+eq "launch: the app ran in its folder with its words whole" "$(head -2 "$HUD_APP_OUT" | tr '\n' ' ')" "$tmp/SECRETDIR-marker [--token=SECRETARG-marker][two words SECRETARG-marker] "
+eq "launch: an old room's command is started the same way" "$(sed -n 4p "$HUD_APP_OUT")" "[SECRETARG-marker legacy]"
+eq "launch: no file is left behind (a stale one is cleared too)" "$(find "$tmp/run2/hud-workspaces" -type f | wc -l)" 0
+# Hyprland refuses: the file goes, the app counts as not started.
+: >"$HUD_ARGLOG"
+out=$(printf '%s\n' "$secret_rooms" | HUD_STUB_REFUSE=1 sroom launch-deck - 2>/dev/null | tail -1)
+eq "launch refused by Hyprland: counted, nothing left, nothing leaked" "$out/$(find "$tmp/run2/hud-workspaces" -type f | wc -l)/$(leaks)" '{"started":0,"skipped":3,"late":0}/0/0'
+# No runtime folder of the user's own: nothing is handed to Hyprland.
+: >"$HUD_ARGLOG"
+out=$(printf '%s\n' "$secret_rooms" | PATH=$wb:$PATH XDG_RUNTIME_DIR=/nonexistent-hud XDG_DATA_HOME=$tmp/data HUD_REQLOG=$tmp/reqlog "$src/ws-room" launch-deck - 2>/dev/null | tail -1)
+eq "launch without a private folder: nothing started, nothing leaked" "$out/$(leaks)/$(grep -c 'ws-room spawn' "$HUD_ARGLOG")" '{"started":0,"skipped":3,"late":0}/0/0'
+# spawn takes only a file ws-room wrote there, and deletes it first.
+rm -f "$HUD_APP_OUT"; sp=$tmp/run2/hud-workspaces
+printf '%s\0' "$tmp" myapp-hud outside >"$tmp/spawn.abcdef"
+sroom spawn "$tmp/spawn.abcdef" 2>/dev/null; eq "spawn: a file outside the private folder is refused" "$?/$([[ -e $HUD_APP_OUT ]] && echo ran)" 1/
+printf '%s\0' "$tmp" myapp-hud name >"$sp/other.abcdef"
+sroom spawn "$sp/other.abcdef" 2>/dev/null; eq "spawn: another name is refused" "$?/$([[ -e $HUD_APP_OUT ]] && echo ran)" 1/
+ln -s "$tmp/spawn.abcdef" "$sp/spawn.linked"
+sroom spawn "$sp/spawn.linked" 2>/dev/null; eq "spawn: a link is refused" "$?/$([[ -e $HUD_APP_OUT ]] && echo ran)/$([[ -e $tmp/spawn.abcdef ]] && echo kept)" 1//kept
+printf '%s\0' "/no/such/folder-hud" myapp-hud gone >"$sp/spawn.gonedr"
+sroom spawn "$sp/spawn.gonedr" 2>/dev/null; eq "spawn: a folder that is gone starts nothing" "$?/$([[ -e $HUD_APP_OUT ]] && echo ran)/$([[ -e $sp/spawn.gonedr ]] && echo left)" 1//
+printf '%s\0' "$tmp" myapp-hud 'a b' c >"$sp/spawn.goodok"
+printf '%s\0' "$tmp" /no/such/app-hud x >"$sp/spawn.noexec"
+sroom spawn "$sp/spawn.noexec" 2>/dev/null; eq "spawn: an app that can't be started is logged" "$?/$(grep -c "spawn: app-hud couldn't be started" "$XDG_STATE_HOME/hud-workspaces/log")" 127/1
+sroom spawn "$sp/spawn.goodok" 2>/dev/null; eq "spawn: its own file is run and deleted" "$?/$(tr '\n' ' ' <"$HUD_APP_OUT")/$([[ -e $sp/spawn.goodok ]] && echo left)" "0/$tmp [a b][c] /"
+rm -f "$sp/other.abcdef" "$sp/spawn.linked"
+unset HUD_ARGLOG HUD_APP_OUT
 grep -q '"omarchy bar set ' "$src/Workspaces.qml" && bad "widget: writes settings in the shell" || ok "widget: writes settings in the shell"
 grep -qE 'roomScript, "launch(-deck)?", String|JSON.stringify\(deck\)\]' "$src/Workspaces.qml" &&
   bad "widget: rooms launched via stdin" || ok "widget: rooms launched via stdin"

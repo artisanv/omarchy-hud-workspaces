@@ -19,7 +19,7 @@ A workspace bar widget for the [Omarchy](https://omarchy.org/) shell: HUD-style 
 cards you can reorder, name, colour and decorate with emoji or your own icons, with transitions that follow
 the order you see on the bar.
 
-Version 1.21.3 · requires Omarchy 4 (Hyprland Lua config) · `jq`, `hyprctl` and `python3` on `PATH` (`ws-setup` and `ws-settings` also use `flock` from util-linux and `sha256sum` from coreutils).
+Version 1.21.4 · requires Omarchy 4 (Hyprland Lua config) · `jq`, `hyprctl` and `python3` on `PATH` (`ws-setup` and `ws-settings` also use `flock` from util-linux and `sha256sum` from coreutils).
 
 **Tested with:** Omarchy 4.6 · Hyprland 0.56 and 0.57 · Quickshell 0.3 · Qt 6.11. Other
 Hyprland versions may work; the widget warns in Settings when yours differs from the
@@ -530,7 +530,8 @@ confirms it.** `install`, `drop` and `remove` all run the same five steps:
    last 20 copies are kept, and always the first copy of each file (what it looked like
    before HUD Workspaces touched it).
 3. **Edits.** Each file is replaced in one step (a temporary file, then a rename), so a
-   file is never left half-written. A symlinked config keeps its link. Inside the marked
+   file is never left half-written. A symlinked config keeps its link (see
+   [links](#links-and-files-that-arent-ws-setups) below). Inside the marked
    blocks only the lines `ws-setup` wrote are ever removed: a block whose end marker was
    edited or deleted can't take the rest of your file with it. A file that something
    else changed while `ws-setup` was running (you in an editor, another tool) is never
@@ -563,6 +564,31 @@ did not write: a stock swipe line you commented out by hand gets no markers and 
 switched back on by Remove, and a post-update hook you edited is neither replaced nor
 deleted (it says so). If you delete the plugin without running **Remove**, the generated file notices and
 binds nothing, so your keys and swipe go back to stock instead of breaking.
+
+#### Links and files that aren't `ws-setup`'s
+
+`ws-setup` deletes only what it can show to be its own:
+
+- **Remove** deletes `hud_workspaces.lua` only when it is a plain file holding exactly
+  what `ws-setup` writes, and neither it nor a folder on the way to it is a link. If
+  the file is a **link** (a dotfiles setup that keeps the real file elsewhere), neither
+  the link nor what it points at is deleted; if `~/.config/hypr` or a folder above it
+  is a link, nothing is deleted from it; if the file was **edited**, it isn't deleted
+  either. In each case Remove still takes the loader line out, succeeds and says what
+  it left alone; nothing loads that file any more, and you can delete it yourself. (A
+  later Install would replace an edited file whose first line is still `ws-setup`'s,
+  keeping a copy in the backups folder.)
+- **Install** and **Window drop** write through such a link, so it stays a link, but
+  only over a file whose first line is `ws-setup`'s own (or an empty file, or no file).
+  Something else under that name, or behind a link of that name, is not replaced: the
+  run stops before changing anything and asks you to move it away.
+- The **post-update hook** is replaced or deleted only while it is a plain file holding
+  exactly what `ws-setup` wrote; an edited hook, or a link, is left as it is. The
+  remembered options (`setup.json`) are never written through a link.
+- The one delete that can go through a link is on the **way back from a failed run**:
+  if nothing was there before the run (a link of that name pointing at nothing, or no
+  file yet in a linked folder) and the run created the file, that file is taken away
+  again, and only while it still holds exactly what the run wrote.
 
 **After an Omarchy update**: updates can rewrite the Hyprland config. The widget checks
 a few seconds after the shell starts and, if the integration was changed, sends a
@@ -653,13 +679,25 @@ From a terminal:
 Rooms and profiles hold folder paths and window titles, so HUD Workspaces keeps them
 private to your user:
 
-- **Nothing on command lines.** Command-line arguments can be read by every local user
-  (`ps`), so the widget saves its settings inside the shell (no `omarchy bar set`
-  processes), hands rooms to `ws-room` on stdin, and `ws-room` builds JSON with `jq`
-  reading stdin and talks to Hyprland over its socket instead of `hyprctl` arguments.
-  `ws-settings import` edits `shell.json` directly from a private temp file.
+- **Nothing of a room on command lines.** Command-line arguments can be read by every
+  local user (`ps`), so the widget saves its settings inside the shell (no `omarchy bar
+  set` processes) and hands rooms to `ws-room` on stdin; `ws-room` does not take a room
+  as an argument at all. Inside `ws-room`, commands, folders and titles are handled
+  with shell builtins and by `jq` reading stdin (never `jq --arg`), for the command
+  list you review as much as for the launch. Hyprland isn't handed them either: an
+  app's folder and command are written to a file only you can read
+  (`$XDG_RUNTIME_DIR/hud-workspaces/`, folder `700`, file `600`), and Hyprland is asked
+  to start `ws-room spawn <that file>`, which reads the file, deletes it and becomes
+  the app. (Hyprland starts things through `sh -c "<line>"`, so anything in that line
+  would show in `ps` until the app is up; now the line holds the helper and the file's
+  name.) A file whose start never happened is cleared by a later launch, once it is
+  two minutes old, and at logout with the rest of that folder.
+  `ws-settings` edits `shell.json` directly from a private temp file. The tests record
+  the arguments of the commands `ws-room` starts while it previews, checks and launches
+  rooms, and what Hyprland is asked to run, and check that none carries a room's
+  command or folder.
 - **Private files.** Backups (`~/.config/omarchy/hud-workspaces/backups/`, folder `700`,
-  files `600`), exports, the log and the record of confirmed commands
+  files `600`), exports (`600`, also over a file that was there before), the log and the record of confirmed commands
   (`~/.local/state/hud-workspaces/`) are only readable by you; backups and logs made by older versions are fixed on the next write.
   `shell.json` keeps the permissions it has.
 - **Text is only text.** Window titles, app names and card, room and profile names are
@@ -667,7 +705,9 @@ private to your user:
   pointing at a web address) is displayed as written and never loads anything.
 - **What stays visible:** an app a room starts runs with its normal command line (for
   example `nautilus --new-window ~/Projects/site`), exactly as if you had opened it
-  yourself from a launcher.
+  yourself from a launcher. The name of a file you pick yourself (a settings file to
+  import, an image to add as an icon) is handed to the tool that reads it, as any file
+  manager would.
 
 ## `ws-step`
 
@@ -706,11 +746,13 @@ ws-room capture-deck <ws>...         capture several workspaces: {"<ws>": [apps]
                                      (all or nothing: exits 1 with no output if any fails)
 ws-room launch-deck [-]              open several rooms at once, from stdin: [{"ws": 3, "apps": [...]}]
 ws-room check [-]                    show what each app would be started with (runs nothing)
+ws-room preview [-]                  the same rooms launch-deck takes: what would run, and
+                                     what is saved, in full (runs nothing)
 ```
 
 The JSON is read as one line from stdin (`-`, the default), e.g.
-`ws-room check - < room.json`. Passing it as an argument still works, but then it is
-visible to other users in `ps`.
+`ws-room check - < room.json`. It is not taken as an argument (that would make the
+room readable to other users in `ps`): `ws-room` refuses and says so.
 
 `launch` and `launch-deck` end with one line of JSON, `{"started": 2, "skipped": 1, "late": 0}`
 (apps started, apps that couldn't be, windows that never showed up); the widget uses it
@@ -795,7 +837,9 @@ more drop off.
 ## Uninstall
 
 1. Undo the Hyprland integration: Setup → Hyprland integration → **Remove**, or
-   `~/.config/omarchy/plugins/swordfish.workspaces/ws-setup remove`.
+   `~/.config/omarchy/plugins/swordfish.workspaces/ws-setup remove`. If
+   `~/.config/hypr/hud_workspaces.lua` is a link, sits in a linked folder or was edited,
+   Remove leaves it (and says so); delete it yourself.
 2. Put the stock widget back: in `~/.config/omarchy/shell.json`, change the bar entry
    `"id": "swordfish.workspaces"` to `"id": "omarchy.workspaces"` (its other keys can go).
    Export your settings first if you might come back.
@@ -819,6 +863,33 @@ the MIT licence; keep it with this plugin, or remove it from your own fork.
 
 ## Changelog
 
+- **1.21.4**: Two points from the marketplace review of 1.21.3, and what an
+  independent review of the fix found beside them. **A room's commands and folders no
+  longer reach any process's arguments but the app's own.** While building the list you review, `ws-room
+  preview` handed the saved and resolved commands and folders to `jq` as arguments,
+  where other local users could read them in `ps`; they now go through stdin. The
+  launch had the same weakness one step later: Hyprland starts an app through
+  `sh -c "cd <folder> && exec <command>"`, which showed in `ps` until the app was up.
+  Now the folder and command wait in a private file and Hyprland is asked to start
+  `ws-room spawn <file>`, which reads it, deletes it and becomes the app. That also
+  retires the socket connection and its `hyprctl`-arguments fallback for systems
+  without `python3`. Fixed the same way: the folder for a stand-in file manager,
+  folder names while a room is saved (`basename <path>`), and app ids looked up in
+  desktop entries. `ws-room` no longer accepts a room as an argument at all.
+  **Remove no longer deletes anything through a link.** `ws-setup remove` followed a
+  linked `hud_workspaces.lua` and deleted the file behind it, which in a dotfiles setup
+  is your own copy. It now deletes that file only when it is a plain file holding
+  exactly what `ws-setup` writes and neither it nor a folder on the way to it is a link;
+  otherwise it is left alone and named, and nothing loads it any more. A link that
+  points nowhere no longer blocks Remove. Also: Install and Window drop no longer
+  replace a file of that name that `ws-setup` didn't write; a linked post-update hook
+  and a linked `setup.json` are never written through; `ws-settings` no longer clears
+  leftover temporary files beside `shell.json` by name pattern (only the exact file a
+  killed run wrote down), puts its daily backup in place by a rename, and `export`
+  refuses to write through a link and is private even over an existing file; the
+  "config changed" notice no longer falls back to a flag file in `/tmp`. 64 new tests,
+  including ones that record the arguments of the commands started during a preview, a
+  check and a launch.
 - **1.21.3**: One point from the marketplace review of 1.21.2: rooms and profiles
   imported with an earlier version carried no mark, so they could still open without
   their commands being shown. **Opening without asking no longer depends on anything
