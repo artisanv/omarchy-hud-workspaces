@@ -2,9 +2,9 @@
   "schemaVersion": 1,
   "id": "swordfish.workspaces",
   "name": "HUD Workspaces",
-  "version": "1.21.4",
+  "version": "2.0.0",
   "author": "Nasser Al-Ostath",
-  "description": "HUD-geometric workspace cards with hover room preview, drag-reorder, name, emoji or custom icon and colour per workspace, window-drop, saved rooms, overflow stack",
+  "description": "HUD workspace cards for the Omarchy bar: up to 99 workspaces, a scrolling stack with type-to-jump and a grid view, name, emoji or icon and colour per card, theme-safe colours, drag-reorder, window-drop, and rooms that restore apps, folders, terminal programs and window places, with auto-save",
   "kinds": [
     "bar-widget"
   ],
@@ -13,7 +13,7 @@
   },
   "barWidget": {
     "displayName": "HUD Workspaces",
-    "description": "HUD-geometric workspace cards with hover room preview, drag-reorder, name, emoji or custom icon and colour per workspace, window-drop, saved rooms, overflow stack",
+    "description": "HUD workspace cards for the Omarchy bar: up to 99 workspaces, a scrolling stack with type-to-jump and a grid view, name, emoji or icon and colour per card, theme-safe colours, drag-reorder, window-drop, and rooms that restore apps, folders, terminal programs and window places, with auto-save",
     "category": "Compositor",
     "allowMultiple": false
   }

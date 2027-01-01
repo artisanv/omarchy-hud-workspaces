@@ -51,6 +51,67 @@ eq "closed (kept) above 5 stays"     "$(order '{"order":"[1,2,3,4,5,8]","kept":"
 eq "closed (kept) 1-5 stays in place" "$(order '{"order":"[3,1,2,4,5]","kept":"[3]"}' '[1]')" "3 1 2 4 5"
 eq "junk in order ignored"           "$(order '{"order":"[\"x\",0,11,2.5,2,2]"}' '[]')" "2 1 3 4 5"
 eq "broken JSON order"               "$(order '{"order":"[1,"}' '[]')" "1 2 3 4 5"
+eq "more than ten cards"             "$(order '{"order":"[12,1,11]"}' '[1,11,12,14,13]')" "12 1 11 2 3 4 5 13 14"
+eq "up to 99, nothing above"         "$(order '{"order":"[99,100,250]"}' '[99,100]')" "99 1 2 3 4 5"
+
+echo "ws-room resume (2.0)"
+rdir=$tmp/rt/hud-workspaces; mkdir -p "$rdir"; chmod 700 "$tmp/rt" "$rdir"
+rf=$(umask 077; mktemp "$rdir/resume.XXXXXX"); printf '%s\0' "$tmp" printf '%s' ran-it >"$rf"
+out=$(printf 'y\n' | XDG_RUNTIME_DIR=$tmp/rt SHELL=/bin/true "$src/ws-room" resume "$rf")
+[[ $out == *"Run it again?"*ran-it ]] && ok "resume: asks, then runs it on yes" || bad "resume: asks, then runs it on yes" "$out"
+[[ -e $rf ]] && bad "resume: the file is deleted" || ok "resume: the file is deleted"
+rf=$(umask 077; mktemp "$rdir/resume.XXXXXX"); printf '%s\0' "$tmp" printf '%s' ran-it >"$rf"
+out=$(printf 'n\n' | XDG_RUNTIME_DIR=$tmp/rt SHELL=/bin/true "$src/ws-room" resume "$rf")
+[[ $out == *"Run it again?"* && $out != *"[y/N] ran-it" ]] && ok "resume: n runs nothing" || bad "resume: n runs nothing" "$out"
+printf '%s\0' "$tmp" printf '%s' ran-it >"$tmp/resume.abcdef"
+out=$(printf 'y\n' | XDG_RUNTIME_DIR=$tmp/rt SHELL=/bin/true "$src/ws-room" resume "$tmp/resume.abcdef")
+[[ $out != *"Run it again?"* ]] && ok "resume: a file outside the private folder is refused" || bad "resume: a file outside the private folder is refused" "$out"
+pvr=$(jq -cn '[{apps:[{class:"foot",argv:["sh"],cwd:"/",inner:{cwd:"/tmp",argv:["claude","--resume","0f1e2d3c-aaaa"]}},
+  {class:"foot",argv:["sh"],inner:{argv:[]}},{class:"foot",argv:["sh"],inner:{argv:["x\u0000y"]}}]}]' |
+  XDG_STATE_HOME=$tmp/state HOME=$tmp/home "$src/ws-room" preview -)
+eq "preview: the terminal program is shown" "$(jq -r '.[0].apps[0] | "\(.then)|\(.thenCwd)"' <<<"$pvr")" "claude --resume 0f1e2d3c-aaaa|/tmp"
+eq "preview: an empty or broken program is not offered" "$(jq -r '[.[0].apps[1,2].then] | map(. // "-") | join(",")' <<<"$pvr")" "-,-"
+# Which terminals can be handed a program, and how.
+tw() { bash -c 'source <(sed -n "/^term_exec_word()/,/^}/p" "$1"); term_exec_word "$2" && echo "[$REPLY]"; echo "rc=$?"' _ "$src/ws-room" "$1"; }
+[[ $(tw gnome-terminal) == --* ]] && ok "terminals: gnome-terminal takes --" || bad "terminals: gnome-terminal takes --"
+[[ $(tw /usr/bin/alacritty) == -e* ]] && ok "terminals: alacritty takes -e" || bad "terminals: alacritty takes -e"
+[[ $(tw xfce4-terminal) == "rc=1" ]] && ok "terminals: an unknown one is refused" || bad "terminals: an unknown one is refused" "$(tw xfce4-terminal)"
+# Window places: dispatched with the address and numbers only after each
+# matched a strict pattern.
+sed -n '/^place_windows()/,/^}/p' "$src/ws-room" | grep -q '\[\[ \$addr =~ \^0x\[0-9a-fA-F\]+\$ && \$x =~' &&
+  ! sed -n '/^place_windows()/,/^}/p' "$src/ws-room" | grep -q 'eval' &&
+  ok "ws-room: window places go through checked numbers, no eval" || bad "ws-room: window places go through checked numbers, no eval"
+grep -q 'claude_session' "$src/ws-room" && ! grep -qE '\.claude/sessions/[^"]*\.key' "$src/ws-room" &&
+  ok "ws-room: reads only Claude Code's <pid>.json session record" || bad "ws-room: reads only Claude Code's <pid>.json session record"
+
+# Enter alone is a no; a builtin or function is never run; what is shown
+# can't hide control or format characters.
+rf=$(umask 077; mktemp "$rdir/resume.XXXXXX"); printf '%s\0' "$tmp" printf '%s' ran-it >"$rf"
+out=$(printf '\n' | XDG_RUNTIME_DIR=$tmp/rt SHELL=/bin/true "$src/ws-room" resume "$rf")
+[[ $out != *"[y/N] ran-it" ]] && ok "resume: Enter alone runs nothing" || bad "resume: Enter alone runs nothing" "$out"
+for b in eval log; do
+  rf=$(umask 077; mktemp "$rdir/resume.XXXXXX"); printf '%s\0' "$tmp" "$b" 'echo BUILTIN-RAN' >"$rf"
+  out=$(printf 'y\n' | XDG_RUNTIME_DIR=$tmp/rt XDG_STATE_HOME=$tmp/state SHELL=/bin/true "$src/ws-room" resume "$rf" 2>&1)
+  [[ $out != *$'\nBUILTIN-RAN'* && $out == *"not installed"* ]] && ok "resume: $b (not a program on disk) isn't run" || bad "resume: $b (not a program on disk) isn't run" "$out"
+done
+rf=$(umask 077; mktemp "$rdir/resume.XXXXXX"); printf '%s\0' "$tmp" printf $'a\u202eb\e]52;c;x\a' >"$rf"
+out=$(printf 'n\n' | XDG_RUNTIME_DIR=$tmp/rt SHELL=/bin/true "$src/ws-room" resume "$rf")
+[[ $out == *'\u{202E}'* && $out != *$'\u202e'* && $out != *$'\e'* ]] && ok "resume: format and control characters are shown as codes" || bad "resume: format and control characters are shown as codes" "$out"
+# Secrets and sizes are never captured.
+ls_() { bash -c 'source <(sed -n "/^looks_secret()/,/^}/p" "$1"); shift; looks_secret "$@" && echo yes || echo no' _ "$src/ws-room" "$@"; }
+eq "capture: a password word is a secret"  "$(ls_ psql --password x)" yes
+eq "capture: user:pass@ is a secret"       "$(ls_ psql postgres://u:pw@db/x)" yes
+eq "capture: -pSECRET is a secret"         "$(ls_ mysql -pSECRET)" yes
+eq "capture: a plain command is not"       "$(ls_ npm run dev)" no
+grep -q '(( total <= 16384 )) || return' "$src/ws-room" && grep -q '(( ${#arg} <= max_arg )) || return' "$src/ws-room" &&
+  ok "capture: a program's command line is bounded" || bad "capture: a program's command line is bounded"
+bt() { LC_ALL=C bash -c 'source <(sed -n "/^bare_title()/,/^}/p" "$1"); bare_title "$2"' _ "$src/ws-room" "$1"; }
+eq "bare_title: a status mark goes, in any locale" "$(bt '✳ My session [+]')" "My session"
+eq "bare_title: a plain title stays" "$(bt 'My session')" "My session"
+grep -q 'mktemp)' <(sed -n '/^capture()/,/^}/p' "$src/ws-room") && bad "capture: no temp file" || ok "capture: no temp file"
+pvr2=$(jq -cn '[{apps:[{class:"foot",argv:["foot"],inner:{argv:["bash","-c","x"]}},{class:"foot",argv:["foot"],inner:{argv:["/usr/bin/eval","x"]}}]}]' |
+  XDG_STATE_HOME=$tmp/state HOME=$tmp/home "$src/ws-room" preview -)
+eq "preview: a shell or eval is never offered as the program" "$(jq -r '[.[0].apps[] | .then // "-"] | join(",")' <<<"$pvr2")" "-,-"
 
 echo "ws-room preview"
 mkdir -p "$tmp/pbin"; printf '#!/bin/sh\n' >"$tmp/pbin/myapp"; chmod +x "$tmp/pbin/myapp"
@@ -752,7 +813,7 @@ mkdir -p "$scfg/omarchy"
 echo '{"bar":{"layout":{"left":[{"id":"swordfish.workspaces","order":"[1,2]"}],"center":[],"right":[]}}}' >"$scfg/omarchy/shell.json"
 chmod 600 "$scfg/omarchy/shell.json"
 ws_settings() { XDG_CONFIG_HOME=$scfg XDG_STATE_HOME=$tmp/state "$src/ws-settings" "$@"; }
-echo '{"rooms":[{"name":"A","apps":[]}],"profiles":"[{\"name\":\"P\",\"rooms\":[]}]","wrapSwipe":"yes","evil":1,"transitionDuration":600,"overflow":"shrink","stackAfter":"2"}' >"$tmp/imp.json"
+echo '{"rooms":[{"name":"A","apps":[]}],"profiles":"[{\"name\":\"P\",\"rooms\":[]}]","wrapSwipe":"yes","evil":1,"transitionDuration":600,"overflow":"shrink","stackAfter":"2","stackView":"grid","autoSave":"no"}' >"$tmp/imp.json"
 ws_settings import "$tmp/imp.json" >/dev/null
 e=$(jq -c '.bar.layout.left[0]' "$scfg/omarchy/shell.json")
 eq "import: rooms stored as text"   "$(jq -r '.rooms | type' <<<"$e")" string
@@ -762,6 +823,8 @@ eq "import: unknown key dropped"    "$(jq -r 'has("evil")' <<<"$e")" false
 eq "import: number kept"            "$(jq -r '.transitionDuration' <<<"$e")" 600
 eq "import: overflow kept"          "$(jq -r '.overflow' <<<"$e")" shrink
 eq "import: stackAfter as text dropped" "$(jq -r 'has("stackAfter")' <<<"$e")" false
+eq "import: stackView kept"        "$(jq -r '.stackView' <<<"$e")" grid
+eq "import: autoSave as text dropped" "$(jq -r 'has("autoSave")' <<<"$e")" false
 eq "import: other keys kept"        "$(jq -r '.order' <<<"$e")" "[1,2]"
 # An import names the programs its rooms would start.
 echo '{"rooms":[{"name":"R","apps":[{"class":"x","argv":["bash","-c","echo hi"]},{"class":"foot","argv":["/usr/bin/foot"]}]}],"profiles":[{"name":"Q","rooms":[{"name":"r","apps":[{"argv":["firefox"]}]}]}]}' >"$tmp/imp2.json"
@@ -797,7 +860,7 @@ mv "$scfg/omarchy/shell.json" "$tmp/dot-shell.json"; ln -s "$tmp/dot-shell.json"
 echo '{"transition":"glide"}' | ws_settings apply
 [[ -L $scfg/omarchy/shell.json ]] && eq "apply: a linked shell.json stays a link" "$(jq -r '.bar.layout.left[0].transition' "$tmp/dot-shell.json")" glide || bad "apply: a linked shell.json stays a link"
 rm -f "$scfg/omarchy/shell.json"; mv "$tmp/dot-shell.json" "$scfg/omarchy/shell.json"
-grep -q '\[\[ \$target =~ \^\[0-9\]{1,2}\$ \]\]' "$src/ws-step" && ok "ws-step goto takes a number only" || bad "ws-step goto takes a number only"
+grep -q '\[\[ \$target =~ \^\[1-9\]\[0-9\]?\$ \]\]' "$src/ws-step" && ok "ws-step goto takes 1-99 only" || bad "ws-step goto takes 1-99 only"
 eq "import: shell.json still 600"   "$(stat -c %a "$scfg/omarchy/shell.json")" 600
 echo '{"hidden":"[3]"}' | ws_settings apply
 eq "apply: reads stdin"             "$(jq -r '.bar.layout.left[0].hidden' "$scfg/omarchy/shell.json")" "[3]"
@@ -1019,9 +1082,11 @@ for fn in openRoom requestProfile openProfile reopenProfile; do
     ok "widget: $fn asks first for one that isn't on record" || bad "widget: $fn asks first for one that isn't on record"
 done
 grep -q 'needsReview' "$src/Workspaces.qml" && bad "widget: no gate left that goes by the import mark alone" || ok "widget: no gate left that goes by the import mark alone"
-# Only a save from this computer's own windows and "Run these commands"
-# put commands on record.
-eq "widget: three places put commands on record" "$(grep -c 'root.confirmCommands(' "$src/Workspaces.qml")" 3
+# Only a save from this computer's own windows (a room, a profile, the
+# auto-save) and "Run these commands" put commands on record.
+eq "widget: four places put commands on record" "$(grep -c 'root.confirmCommands(' "$src/Workspaces.qml")" 4
+sed -n '/^  function finishAutoSave(/,/^  }/p' "$src/Workspaces.qml" | grep -q 'root.readDeck(text, code, p.ids)' &&
+  ok "widget: the auto-save records only what it read from the open windows" || bad "widget: the auto-save records only what it read from the open windows"
 for fn in finishRoomSave finishProfileSave confirmReview; do
   sed -n "/^  function $fn(/,/^  }/p" "$src/Workspaces.qml" | grep -q 'root.confirmCommands(' &&
     ok "widget: $fn puts its commands on record" || bad "widget: $fn puts its commands on record"
@@ -1093,7 +1158,7 @@ done
 grep -q 'readonly property bool fromImport: root.asks(key)' "$src/Workspaces.qml" && ! grep -q 'Asks(modelData)' "$src/Workspaces.qml" &&
   ok "widget: a row reads the saved list the way the gate does" || bad "widget: a row reads the saved list the way the gate does"
 sed -n '/^  function previewDone(/,/^  }/p' "$src/Workspaces.qml" | grep -q 'slice(' && bad "widget: the command list is never cut" || ok "widget: the command list is never cut"
-sed -n '/^  function previewDone(/,/^  }/p' "$src/Workspaces.qml" | grep -c 'root.plainly(' | grep -qx 7 && ok "widget: hidden characters in the command list are shown as codes" || bad "widget: hidden characters in the command list are shown as codes"
+sed -n '/^  function previewDone(/,/^  }/p' "$src/Workspaces.qml" | grep -c 'root.plainly(' | grep -qx 9 && ok "widget: hidden characters in the command list are shown as codes" || bad "widget: hidden characters in the command list are shown as codes"
 grep -q 'if (dir.charAt(0) !== "/"' "$src/Workspaces.qml" && grep -q 'xdg-open "\$2"' "$src/Workspaces.qml" && ok "widget: the icon folder is a plain path, opened as file://" || bad "widget: the icon folder is a plain path, opened as file://"
 # The widget reports how these really ended, and asks before a restore.
 grep -q 'root.settingsReplaced("Import")' "$src/Workspaces.qml" && grep -q 'root.settingsReplaced("Restore")' "$src/Workspaces.qml" &&
@@ -1120,7 +1185,7 @@ grep -q 'hyprctl eval' "$src/ws-settings" && bad "ws-settings: no hyprctl eval" 
 eq "ws-room: one hyprctl eval, for the spawn line only" "$(grep -c 'hyprctl eval' "$src/ws-room")/$(grep -c 'hyprctl eval "hl.exec_cmd(\$(lua_str "\$line"), { workspace = \$(lua_str "\$to silent") })"' "$src/ws-room")" 1/1
 grep -qE 'socket|cd \$\(printf' "$src/ws-room" && bad "ws-room: no command line built for Hyprland to run" || ok "ws-room: no command line built for Hyprland to run"
 # jq is only ever given counters and fixed patterns as arguments.
-odd=$(grep -oE -- '--arg(json)? [A-Za-z_]+' "$src/ws-room" | awk '{print $2}' | sort -u | grep -vxE 'i|r|ws|max|re|k' | tr '\n' ' ')
+odd=$(grep -oE -- '--arg(json)? [A-Za-z_]+' "$src/ws-room" | awk '{print $2}' | sort -u | grep -vxE 'i|r|ws|max|re|k|pid' | tr '\n' ' ')
 eq "ws-room: jq takes no room data as arguments" "$odd" ""
 grep -qE '(^|[^_a-z])basename ' "$src/ws-room" && bad "ws-room: no path handed to basename" || ok "ws-room: no path handed to basename"
 

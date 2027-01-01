@@ -64,7 +64,7 @@ known='{
   "transition": "string", "transitionCurve": "string", "transitionDuration": "number",
   "transitionDistance": "number", "swipeNatural": "boolean", "wrapSwipe": "boolean",
   "wrapScroll": "boolean", "keysFollowBar": "boolean", "activeStyle": "string", "overflow": "string", "stackAfter": "number",
-  "resetOnBoot": "boolean", "iconDir": "string"
+  "resetOnBoot": "boolean", "iconDir": "string", "stackView": "string", "autoSave": "boolean"
 }'
 
 entry() {

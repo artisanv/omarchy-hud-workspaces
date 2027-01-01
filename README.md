@@ -12,14 +12,14 @@
 </p>
 
 <p align="center">
-  <img src="screenshots/screenshot-7.png" alt="HUD Workspaces: cards on the bar, with the overflow stack fanned out" width="760">
+  <img src="preview.png" alt="HUD Workspaces 2.0: the stack list and grid with 13 cards, three themes, Auto-save and a terminal offering its program again" width="760">
 </p>
 
 A workspace bar widget for the [Omarchy](https://omarchy.org/) shell: HUD-style workspace
 cards you can reorder, name, colour and decorate with emoji or your own icons, with transitions that follow
 the order you see on the bar.
 
-Version 1.21.4 · requires Omarchy 4 (Hyprland Lua config) · `jq`, `hyprctl` and `python3` on `PATH` (`ws-setup` and `ws-settings` also use `flock` from util-linux and `sha256sum` from coreutils).
+Version 2.0.0 · requires Omarchy 4 (Hyprland Lua config) · `jq`, `hyprctl` and `python3` on `PATH` (`ws-setup` and `ws-settings` also use `flock` from util-linux and `sha256sum` from coreutils).
 
 **Tested with:** Omarchy 4.6 · Hyprland 0.56 and 0.57 · Quickshell 0.3 · Qt 6.11. Other
 Hyprland versions may work; the widget warns in Settings when yours differs from the
@@ -29,10 +29,17 @@ tested one, and problems are written to `~/.local/state/hud-workspaces/log`.
 
 - **Cards you can read.** Give each workspace a name, an emoji or your own icon, and a
   colour. The active card is filled with its colour; cards with windows are marked.
-- **Overflow stack.** Cards that don't fit wait in a stack chip; one click fans them out,
-  and you drag them up or down to put them in your order (new in 1.20). Or keep the bar
-  short and put every card into one container that shows the workspace you're on.
-  [More](#many-cards-the-overflow-stack)
+- **As many cards as you need.** Up to 99 workspaces. Cards that don't fit wait in a
+  stack chip with a strip of their colours and a count; past ten, a scroll wheel shows on
+  it. Its list scrolls, with a ruler beside it, finds a card as you type its name or
+  number, and has a grid view with large icons. [More](#many-cards-the-overflow-stack)
+- **Rooms come back as you left them.** Terminals reopen in their folder and offer to run
+  their program again (Claude Code returns to the same conversation), floating windows
+  go back to their place and size, and **Auto-save** keeps your setup every few minutes.
+  [More](#rooms)
+- **Colours that read in every theme.** Card colours are lifted or deepened just enough
+  to stay readable on the theme's background, and the active card carries corner marks
+  in the ink that contrasts best with its fill.
 - **Your order, everywhere.** Drag cards to reorder them. Scroll, 3-finger swipe,
   Super+number and the slide direction of the transition all follow the order on the bar.
 - **Room preview.** Hover a card to see the windows on that workspace; click one to focus
@@ -47,7 +54,46 @@ tested one, and problems are written to `~/.local/state/hud-workspaces/log`.
   never passed on command lines. The widget makes no network requests.
   [More](#privacy)
 
-## What's new in 1.21
+## What's new in 2.0
+
+<table>
+  <tr>
+    <td width="50%"><img src="screenshots/screenshot-10.png" alt="The stack list with 13 cards"></td>
+    <td width="50%"><img src="screenshots/screenshot-11.png" alt="The stack grid"></td>
+  </tr>
+  <tr>
+    <td valign="top"><b>List.</b> Scrolls past nine cards, with a ruler that shows where you are (the active card's mark in the accent colour; click the ruler to jump). <b>Type to jump</b>: <code>7 / 13</code> says where you are.</td>
+    <td valign="top"><b>Grid.</b> Two columns of large tiles: the emoji, icon or number, the name and the window count. The choice is remembered.</td>
+  </tr>
+</table>
+
+- **Past ten workspaces.** Cards now go up to 99 (the number keeps everything bounded;
+  Super+1…0 still go to the first ten cards on the bar). Card 10 is labelled **10**, no
+  longer **0**. On the bar, the stack chip shows a strip of its cards' colours, the count,
+  and a small scroll wheel once there are more than ten.
+- **Type to jump.** Open the stack and type part of a card's name or its number: the list
+  narrows as you type, **Enter** goes there, **↑ ↓** (and **← →** in the grid) move the
+  pick, **Esc** clears the search, then closes.
+- **Grid view.** Switch between list and grid at the top of the stack.
+- **Readable colours in any theme.** A card colour that is too close to the theme's
+  background is lifted (dark themes) or deepened (light themes) until it has at least 3:1
+  contrast. Text on the active card is black or white, whichever reads better, and its
+  corner marks use the same ink, so the active card stands out even when its colour is
+  close to the bar's.
+- **Terminals come back to what they were doing.** When a room or profile is saved, a
+  terminal that was running a program (an editor, a server, Claude Code) records it. When
+  the room opens, the terminal shows that command and asks **Run it again? [y/N]** before
+  anything runs; either way you end up in your shell in the same folder. Claude Code is
+  reopened with `--resume <its session>`, so you return to the same conversation.
+  [More](#rooms)
+- **Window places.** Floating windows reopen at the place and size they had; tiled
+  windows reopen in their order.
+- **Auto-save.** Every 5 minutes, and shortly after you leave a workspace, your cards with
+  apps are saved as the profile **Auto-save**, only when something changed. On by
+  default; turn it off in the Profiles tab. [More](#auto-save)
+- **Profiles hold up to 20 cards** (was 10).
+
+### In 1.21
 
 - **Setup changes are confirmed, not assumed.** Install, Remove and the **Window drop**
   switch change your Hyprland config only after a copy of every file has been made and
@@ -78,7 +124,7 @@ tested one, and problems are written to `~/.local/state/hud-workspaces/log`.
 - **Fixes.** The card editor always shows (and saves) the card you opened it on, also
   when you right-click another card while it is open. Deleting a room or profile takes
   two presses. A card whose apps are being closed for a profile keeps its name until
-  they are gone. **+** says so when all ten workspaces are in use.
+  they are gone. **+** says so when every workspace is in use.
 
 ### In 1.20
 
@@ -132,11 +178,20 @@ Full list in the [changelog](#changelog) and the
     <td align="center" valign="top"><img src="screenshots/screenshot-9.png" alt="Stack settings"><br><b>Stack settings</b><br>Stack, shrink, or one container.</td>
   </tr>
   <tr>
+    <td align="center" valign="top"><img src="screenshots/screenshot-12.png" alt="Type to jump"><br><b>Type to jump</b><br>Find a card by name or number.</td>
+    <td align="center" valign="top"><img src="screenshots/screenshot-14.png" alt="Auto-save"><br><b>Auto-save</b><br>Your setup, kept every few minutes.</td>
+    <td align="center" valign="top"><img src="screenshots/screenshot-15.png" alt="A terminal offers its program again"><br><b>Terminal programs</b><br>Asked before they run again.</td>
+  </tr>
+  <tr>
     <td align="center" valign="top"><img src="screenshots/screenshot-1.png" alt="Settings"><br><b>Settings</b><br>Transitions, navigation, appearance.</td>
     <td align="center" valign="top"><img src="screenshots/screenshot-5.png" alt="How to use"><br><b>How to use</b><br>The guide, inside the panel.</td>
     <td align="center" valign="top"><img src="screenshots/screenshot-6.png" alt="About"><br><b>About</b><br>Answers to common questions.</td>
   </tr>
 </table>
+
+The same stack in Catppuccin Latte, Hackerman and Tokyo Night:
+
+![The stack grid in three themes](screenshots/screenshot-13.png)
 
 The bar with named cards:
 
@@ -149,7 +204,7 @@ The bar with named cards:
   [overflow stack](#many-cards-the-overflow-stack) ·
   [closing](#closing-a-workspace-editor--close) · [custom icons](#custom-icons) ·
   [deleting](#deleting-a-workspace-editor--delete)
-- [Rooms](#rooms) · [Profiles](#profiles) ·
+- [Rooms](#rooms) · [Auto-save](#auto-save) · [Profiles](#profiles) ·
   [Transition settings](#transition-settings-right-click-)
 - [Hyprland integration](#hyprland-integration)
 - [Settings reference](#settings-reference) · [Backup and restore](#backup-and-restore) ·
@@ -157,6 +212,7 @@ The bar with named cards:
 - [`ws-step`](#ws-step) · [`ws-room`](#ws-room)
 - [Troubleshooting](#troubleshooting) · [Uninstall](#uninstall) · [About](#about) ·
   [Changelog](#changelog)
+- The illustrated guide as a PDF: [`docs/HUD-Workspaces-Guide.pdf`](docs/HUD-Workspaces-Guide.pdf)
 
 ---
 
@@ -174,7 +230,7 @@ Or from a release zip / folder:
    (the folder name and the `id` in `manifest.json` must both be `swordfish.workspaces`).
 2. Check the download and make the scripts executable:
    ```bash
-   sha256sum -c swordfish-hud-workspaces-v1.20.1.zip.sha256   # next to the zip
+   sha256sum -c swordfish-hud-workspaces-v2.0.0.zip.sha256   # next to the zip
    chmod +x ~/.config/omarchy/plugins/swordfish.workspaces/ws-*
    ```
 3. Put the widget on the bar in place of the stock workspaces widget:
@@ -233,17 +289,24 @@ On a vertical bar, cards stay compact and show the emoji, icon or number only.
 
 ### Many cards: the overflow stack
 
-![The stack chip fanned out](screenshots/screenshot-7.png)
+![The stack list with 13 cards](screenshots/screenshot-10.png)
 
 The cards only use the space up to the next thing on the bar (the clock, the indicators,
 or whatever comes after this widget), so they never cover it. When they don't all fit,
 named cards first shorten their names a little ("Claude-D…"; hover a card for its full
 name). If that isn't enough, the cards that fit stay on the bar and the rest wait in the
-**stack chip**: a little deck with a count, just before **+**.
+**stack chip**, just before **+**: a strip of the stacked cards' colours (the active one
+taller) and a count. With more than ten cards a small scroll wheel appears on it, and
+while every card is in the chip the count reads like `7/13`: the card you're on, of all.
+
+You can have up to 99 workspaces.
 
 | Action | What it does |
 |---|---|
-| **Click the stack chip** | Fan the stacked cards out below it. Click anywhere else to close it. |
+| **Click the stack chip** | Open the stacked cards below it. Click anywhere else, or press **Esc**, to close it. |
+| **Type** | Find a card by name or number: the list narrows as you type; **Enter** goes to the picked card, **↑ ↓** (**← →** in the grid) move the pick, **Esc** clears the search. |
+| **Scroll** in the list | Past nine cards the list scrolls; the fades at its edges and "▾ 4 more" say there's more. The ruler on its right has a mark per card (brighter: in view; accent: the active card); click it to scroll there. |
+| **List / grid buttons** | Switch between rows and a two-column grid of large tiles. Remembered (`stackView`). |
 | **Click** a stacked card | Go to that workspace. |
 | **Right-click** a stacked card | Open the card editor for it. |
 | **Drag** a stacked card up or down | Put it somewhere else in the stack. The other cards step aside while you drag; the order is saved when you let go. |
@@ -370,23 +433,63 @@ rebuild a workspace in one click, for example after the fresh start on reboot.
   its card appears at the end of the bar, you switch to it and its apps start there.
 - **Delete**: **✕** next to the room.
 
-Rooms reopen the apps in the same folders, not their contents:
+Rooms reopen the apps in the same folders, and what can be read from outside them:
 
 - **Files (Nautilus)** opens a new window **at the folder each window was showing**
   (read from Nautilus itself, one folder per window; for a window with several tabs, the
   tab matching its title).
-- **Terminal** comes back as a fresh shell **in the folder it was in**. Commands that
-  were running (an editor, Claude Code, a server) and the scrollback are not brought
-  back. GNOME Terminal windows all share one process, so the folder comes from the
+- **Terminal** comes back **in the folder it was in**. If it was running a program (an
+  editor, a server, Claude Code), that program is saved with the room. When the room
+  opens, the terminal shows the command and the folder and asks **Run it again? [y/N]**:
+  **y** runs it, anything else (Enter too) doesn't; keys typed before the question don't
+  count. Either way you're left in your shell afterwards, and Ctrl-C stops the program,
+  not the terminal. A
+  program that is no longer installed is reported, not run. Claude Code is saved as
+  `claude --resume <session>`, so you return to the same conversation (the session is
+  read from Claude Code's own record of its running process,
+  `~/.claude/sessions/<pid>.json`, and only for a terminal whose title is that session's
+  name). The scrollback is not brought back. Supported terminals: foot, Alacritty,
+  Ghostty, Kitty, Konsole, xterm, GNOME Terminal and Ptyxis; others reopen in their
+  folder without the program. **A command line that looks like it holds a secret** (a
+  word such as password, token, secret, key, auth, cookie or credential, a
+  `user:password@` address, or `-p<password>`) is never saved, and neither is one
+  longer than 16 KB; that terminal reopens in its folder only. Two terminals of one app running the same program can't
+  be told apart, so neither is saved with it rather than guessing.
+  GNOME Terminal windows all share one process, so the folder comes from the
   window title (`user@host:~/path`, the default), or, when a program has changed the
   title, from the shell sitting in a folder that a Files window in the same room shows,
   the usual "open a terminal here" setup.
-- **Browser** opens a new window (with its own session restore, if set).
+- **Browser** opens a new window (with its own session restore, if set). Tabs are the
+  browser's to restore: turn on "Continue where you left off" in it.
+- **Window places.** A floating window goes back to the place and size it had; tiled
+  windows come back in their order and Hyprland tiles them.
 - **Flatpak apps** are reopened with `flatpak run`.
 
-Example: a workspace with Files in `~/Projects/site` and a terminal opened there, saved
-as a room, reopens as Files at `~/Projects/site` plus a terminal in `~/Projects/site`.
+Example: a workspace with Files in `~/Projects/site` and a terminal running
+`npm run dev` there, saved as a room, reopens as Files at `~/Projects/site` plus a
+terminal in `~/Projects/site` that asks whether to run `npm run dev` again.
 Rooms are never cleared by the fresh start on reboot.
+
+The list shown by **Commands** (and before an imported room or profile first runs)
+includes the program each terminal will offer, as
+"Then asks, in the terminal, to run: …". The program is part of what goes on record, so
+a room whose terminal program changed asks again like any other changed command.
+
+### Auto-save
+
+With **Auto-save** on (Profiles tab, on by default), the cards that have apps are saved
+as the profile **Auto-save**: their names, emoji, colours, apps, folders, terminal
+programs and window places. It runs every 5 minutes and 15 seconds after you switch
+workspace, but only reads your windows when the set of apps changed (or half an hour
+has passed), and only writes when the result differs from what is saved. Open it like
+any profile after a crash or a reboot. Only the latest version is kept; the daily
+settings backup (Setup → Backup) holds older ones. The first time it saves after the
+shell starts, the Auto-save it found is kept aside as **Auto-save (before)**, so a fresh
+start after a crash or reboot never replaces the setup you want back. It waits while a
+room or profile is opening, and for a minute after, and never writes over a profile of
+yours that happens to be called "Auto-save". It was read from your own windows, so its
+commands are on record and it opens without asking. It holds the first 20 cards that
+have apps.
 
 ## Profiles
 
@@ -631,6 +734,8 @@ be set from a terminal, e.g. `omarchy bar set swordfish.workspaces transition sl
 | `recentEmoji` | recently used emoji (JSON list, newest first) | `[]` |
 | `recentColors` | recently used custom colours (JSON list) | `[]` |
 | `lastBoot` | internal: the boot the widget last saw | |
+| `stackView` | `list` / `grid`: how the stack opens | `list` |
+| `autoSave` | `true` / `false`: keep the cards with apps as the profile "Auto-save" | `true` |
 | `fitReserve` | internal: room (px) kept free for the bar's hover-revealed indicators | |
 
 Numbers and booleans need `--json`, e.g. `omarchy bar set swordfish.workspaces transitionDuration 600 --json`.
@@ -700,6 +805,14 @@ private to your user:
   files `600`), exports (`600`, also over a file that was there before), the log and the record of confirmed commands
   (`~/.local/state/hud-workspaces/`) are only readable by you; backups and logs made by older versions are fixed on the next write.
   `shell.json` keeps the permissions it has.
+- **Terminal programs.** To see what a terminal runs, `ws-room` reads `/proc` for that
+  terminal's own child processes (their command line, folder and the terminal's
+  foreground process), and for Claude Code the one small session record of that running
+  process. Nothing else of theirs is read. When a room reopens, the program goes to the
+  terminal in a private file (`resume.XXXXXX`, same folder and rules as above), which
+  `ws-room resume` reads and deletes before it asks you; the terminal's command line
+  holds only that file's name. A file that isn't in the private folder, or isn't yours,
+  is refused.
 - **Text is only text.** Window titles, app names and card, room and profile names are
   always shown as plain text, so a title containing HTML (for example an `<img>` tag
   pointing at a web address) is displayed as written and never loads anything.
@@ -747,7 +860,10 @@ ws-room capture-deck <ws>...         capture several workspaces: {"<ws>": [apps]
 ws-room launch-deck [-]              open several rooms at once, from stdin: [{"ws": 3, "apps": [...]}]
 ws-room check [-]                    show what each app would be started with (runs nothing)
 ws-room preview [-]                  the same rooms launch-deck takes: what would run, and
-                                     what is saved, in full (runs nothing)
+                                     what is saved, in full, with each terminal's program
+                                     (runs nothing)
+ws-room resume <file>                used by a reopened terminal: show its saved program,
+                                     ask, run it on yes, then start your shell
 ```
 
 The JSON is read as one line from stdin (`-`, the default), e.g.
@@ -862,6 +978,19 @@ the MIT licence; keep it with this plugin, or remove it from your own fork.
 ---
 
 ## Changelog
+
+- **2.0.0**: **More than ten workspaces** (up to 99): a colour strip, count and scroll
+  wheel on the stack chip; the stack list scrolls with a ruler, finds cards as you type
+  (name or number) and has a grid view; card 10 is labelled 10. **Rooms restore more**:
+  a terminal's running program is saved and offered again, with a yes/no question in the
+  terminal before it runs (Claude Code resumes its conversation); floating windows get
+  their place and size back. **Auto-save** keeps the cards with apps as the profile
+  "Auto-save", only when something changed, with a switch in the Profiles tab.
+  **Theme-safe colours**: card colours are adjusted to at least 3:1 contrast against the
+  theme's background, text on the active card picks black or white by contrast, and the
+  active card has corner marks. Profiles hold up to 20 cards. Privacy unchanged: the
+  program a terminal reruns travels in a private file, never on a command line, and is
+  part of the command record an imported room must be confirmed against. Tests: 420.
 
 - **1.21.4**: Two points from the marketplace review of 1.21.3, and what an
   independent review of the fix found beside them. **A room's commands and folders no

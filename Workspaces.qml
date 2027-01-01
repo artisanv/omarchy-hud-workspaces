@@ -17,6 +17,11 @@ BarWidget {
   // stock widget's) so nothing keyed on it before then is misrouted.
   moduleName: "swordfish.workspaces"
 
+  // Highest workspace id that gets a card. Past ten there is no Super+<n>
+  // key, but click, wheel, swipe and type-to-jump reach every card. The bound
+  // keeps a hand-edited shell.json from growing the bar without end.
+  readonly property int maxWorkspace: 99
+
   function workspaceById(id) {
     var values = Hyprland.workspaces.values
     for (var i = 0; i < values.length; i++) {
@@ -39,7 +44,7 @@ BarWidget {
 
     for (var i = 0; i < values.length; i++) {
       var lid = values[i].id
-      if (lid > 0 && lid <= 10) live.push(lid)
+      if (lid > 0 && lid <= root.maxWorkspace) live.push(lid)
     }
 
     var hidden = root.hiddenSet
@@ -58,7 +63,7 @@ BarWidget {
     if (Array.isArray(order)) {
       for (var j = 0; j < order.length; j++) {
         var oid = Number(order[j])
-        if (!isFinite(oid) || Math.floor(oid) !== oid || oid < 1 || oid > 10) continue
+        if (!isFinite(oid) || Math.floor(oid) !== oid || oid < 1 || oid > root.maxWorkspace) continue
         if (seen[oid]) continue
         if ((oid > 5 || hidden[oid]) && !kept[oid] && live.indexOf(oid) === -1) continue
         seen[oid] = true
@@ -104,7 +109,7 @@ BarWidget {
         raw = []
       }
     }
-    return Array.isArray(raw) ? raw.map(Number).filter(function(n) { return n >= 1 && n <= 10 }) : []
+    return Array.isArray(raw) ? raw.map(Number).filter(function(n) { return n >= 1 && n <= root.maxWorkspace && Math.floor(n) === n }) : []
   }
   onSavedHiddenChanged: root.localHidden = null
   readonly property var hiddenList: root.localHidden !== null ? root.localHidden : root.savedHidden
@@ -126,7 +131,7 @@ BarWidget {
         raw = []
       }
     }
-    return Array.isArray(raw) ? raw.map(Number).filter(function(n) { return n >= 1 && n <= 10 }) : []
+    return Array.isArray(raw) ? raw.map(Number).filter(function(n) { return n >= 1 && n <= root.maxWorkspace && Math.floor(n) === n }) : []
   }
   onSavedKeptChanged: root.localKept = null
   readonly property var keptList: root.localKept !== null ? root.localKept : root.savedKept
@@ -743,13 +748,13 @@ BarWidget {
       }
     }
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {}
-    // Only workspaces 1-10, with bounded strings: a bloated or hand-edited
+    // Only workspaces 1-maxWorkspace, with bounded strings: a bloated or hand-edited
     // shell.json can't bog the bar down.
     var out = {}
     for (var key in raw) {
       var n = Number(key)
       var e = raw[key]
-      if (!(n >= 1 && n <= 10 && Math.floor(n) === n) || !e || typeof e !== "object") continue
+      if (!(n >= 1 && n <= root.maxWorkspace && Math.floor(n) === n) || !e || typeof e !== "object") continue
       var clean = {}
       if (e.name) clean.name = String(e.name).slice(0, 40)
       if (e.emoji) clean.emoji = String(e.emoji).slice(0, 16)
@@ -855,7 +860,7 @@ BarWidget {
   }
 
   function numberLabel(id) {
-    return id === 10 ? "0" : String(id)
+    return String(id)
   }
 
   // What the card shows: the emoji when one is set, else the number.
@@ -1291,7 +1296,7 @@ BarWidget {
     var values = Hyprland.workspaces.values
     for (var j = 0; j < values.length; j++) used[values[j].id] = true
     used[excluding] = true
-    for (var n = 1; n <= 10; n++) {
+    for (var n = 1; n <= root.maxWorkspace; n++) {
       if (!used[n]) return n
     }
     return -1
@@ -1503,9 +1508,41 @@ BarWidget {
   readonly property bool solidActive: String(root.setting("activeStyle", "solid")) !== "outline"
 
   // Dark or light text, whichever reads better on `c`.
+  // WCAG relative luminance and contrast ratio, so colours stay readable
+  // whatever the theme: a card's own colour can sit on a light or a dark
+  // bar, and the theme can be any of them.
+  function luminance(c) {
+    var q = Qt.color(String(c))
+    function ch(v) { return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4) }
+    return 0.2126 * ch(q.r) + 0.7152 * ch(q.g) + 0.0722 * ch(q.b)
+  }
+  function contrastRatio(a, b) {
+    var la = root.luminance(a)
+    var lb = root.luminance(b)
+    return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05)
+  }
+  // Black or white, whichever reads better on c.
   function contrastOn(c) {
-    var lum = 0.299 * c.r + 0.587 * c.g + 0.114 * c.b
-    return lum > 0.55 ? "#0d0f10" : "#ffffff"
+    return root.contrastRatio(c, "#0d0f10") >= root.contrastRatio(c, "#ffffff") ? "#0d0f10" : "#ffffff"
+  }
+  // A card colour nudged toward white (dark theme) or black (light theme)
+  // until it stands at least 3:1 against the theme background; a colour that
+  // already does is returned as it is. The hue stays, so a red card is
+  // still red. Cached: every card asks on every repaint.
+  property var tintCache: ({})
+  function safeTint(c, against) {
+    var bg = Qt.color(String(against !== undefined ? against : Commons.Color.background))
+    var t = Qt.color(String(c))
+    var key = String(t) + "|" + String(bg)
+    var hit = root.tintCache[key]
+    if (hit !== undefined) return hit
+    var toward = root.luminance(bg) < 0.4 ? Qt.rgba(1, 1, 1, 1) : Qt.rgba(0, 0, 0, 1)
+    var out = t
+    for (var i = 1; i <= 10 && root.contrastRatio(out, bg) < 3; i++)
+      out = Qt.tint(t, Qt.rgba(toward.r, toward.g, toward.b, i * 0.08))
+    if (Object.keys(root.tintCache).length > 400) root.tintCache = ({})
+    root.tintCache[key] = out
+    return out
   }
 
   // How many named cards this boot's fresh start cleared: the panel says so
@@ -1570,7 +1607,7 @@ BarWidget {
 
   // Several keys in one queued write.
   // `keep`: cards that must stay on the bar even with nothing on them yet
-  // (a room or profile card on 6-10 would otherwise vanish the moment it is
+  // (a room or profile card above 5 would otherwise vanish the moment it is
   // left, before its apps have opened).
   function persistAll(order, hidden, labels, keep) {
     if (!root.bar) return
@@ -1583,7 +1620,7 @@ BarWidget {
     if (Array.isArray(keep)) {
       for (var i = 0; i < keep.length; i++) {
         var kid = Number(keep[i])
-        if (kid > 5 && kid <= 10 && kept.indexOf(kid) === -1) {
+        if (kid > 5 && kid <= root.maxWorkspace && kept.indexOf(kid) === -1) {
           kept.push(kid)
           keptChanged = true
         }
@@ -1724,7 +1761,7 @@ BarWidget {
     }
     var id = root.freeWorkspaceId(-1)
     if (id < 0) {
-      root.roomNotice = "No free workspace (all 10 are in use)."
+      root.roomNotice = "No free workspace (all " + root.maxWorkspace + " are in use)."
       return
     }
     var labels = JSON.parse(JSON.stringify(root.labels))
@@ -2086,6 +2123,13 @@ BarWidget {
         }
         if (savedFolder !== "" && savedFolder !== folder) lines.push("   Saved folder: " + root.plainly(savedFolder))
         if (via !== "") lines.push("   Started through the desktop entry of: " + root.plainly(via))
+        // A terminal's own program: offered again in that terminal, which
+        // asks before it runs it.
+        var then = String(apps[a].then || "")
+        if (then !== "") {
+          lines.push("   Then asks, in the terminal, to run: " + root.plainly(then))
+          if (String(apps[a].thenCwd || "") !== "") lines.push("   in " + root.plainly(String(apps[a].thenCwd)))
+        }
       }
     }
     if (!ok) {
@@ -2185,6 +2229,10 @@ BarWidget {
       var folder = root.appFolder(a) || cwd
       if (folder && folder !== home && /term|alacritty|kitty|foot|ghostty|wezterm|konsole|folio|nautilus|thunar|nemo|dolphin/i.test(cls))
         label += " (" + folder.split("/").pop() + ")"
+      // The program it offers to run again: "Terminal (proj) → claude".
+      var inner = a.inner && a.inner.argv && a.inner.argv.length > 0 ? String(a.inner.argv[0]).split("/").pop() : ""
+      if (inner !== "") label += " \u2192 " + inner
+      if (a.geo && a.geo.floating === true) label += " \u25A2"
       return label
     }).join(" \u00b7 ")
   }
@@ -2196,6 +2244,8 @@ BarWidget {
   // text under `profiles`: [{ name, rooms: [room, ...] }]. Like rooms, never
   // cleared by the fresh start on reboot.
   readonly property int maxProfiles: 20
+  // Cards in one profile (one launch). ws-room starts at most this many rooms.
+  readonly property int maxProfileRooms: 20
   property var localProfiles: null
   readonly property var savedProfiles: {
     var raw = root.setting("profiles", [])
@@ -2211,7 +2261,7 @@ BarWidget {
       .slice(0, root.maxProfiles).map(function(p) {
         var rooms = []
         var rawRooms = Array.isArray(p.rooms) ? p.rooms : []
-        for (var i = 0; i < rawRooms.length && rooms.length < 10; i++) {
+        for (var i = 0; i < rawRooms.length && rooms.length < root.maxProfileRooms; i++) {
           var r = rawRooms[i]
           if (!r || typeof r !== "object" || Array.isArray(r)) continue
           var room = {}
@@ -2228,6 +2278,7 @@ BarWidget {
         var profile = { name: String(p.name || "Profile").slice(0, 40), rooms: rooms }
         // Left by an import: asks, with its commands in full, before it first runs.
         if (p.imported === true) profile.imported = true
+        if (p.auto === true) profile.auto = true
         return profile
       })
   }
@@ -2252,7 +2303,7 @@ BarWidget {
       }
     }
     if (!raw || typeof raw !== "object" || !Array.isArray(raw.ids)) return { name: "", ids: [] }
-    var ids = raw.ids.map(Number).filter(function(n) { return n >= 1 && n <= 10 }).slice(0, 10)
+    var ids = raw.ids.map(Number).filter(function(n) { return n >= 1 && n <= root.maxWorkspace && Math.floor(n) === n }).slice(0, root.maxProfileRooms)
     return { name: String(raw.name || ""), ids: ids }
   }
   onSavedActiveChanged: root.localActive = null
@@ -2496,7 +2547,9 @@ BarWidget {
   function saveProfile(name) {
     var ids = root.pickedIds
     if (ids.length === 0 || profileCapture.running) {
-      root.profileNotice = ids.length === 0 ? "Pick at least one card." : ""
+      root.profileNotice = ids.length === 0 ? "Pick at least one card."
+        : root.pendingProfile !== null && root.pendingProfile.auto === true ? "Auto-save is reading your windows. Try again in a moment."
+        : ""
       return
     }
     name = String(name || "").trim().slice(0, 40) || ("Profile " + (root.profiles.length + 1))
@@ -2513,6 +2566,7 @@ BarWidget {
     if (profileLauncher.running) {
       // A room opened while a profile is still starting: run it on its own.
       var extra = launcherComponent.createObject(root, { payload: JSON.stringify(deck), kind: kind || "room" })
+      if (extra) root.roomsLaunching += 1
       if (extra) extra.running = true
       return
     }
@@ -2544,6 +2598,7 @@ BarWidget {
     id: launcherComponent
     RoomLauncher {
       onExited: function(code) {
+        root.roomsLaunching = Math.max(0, root.roomsLaunching - 1)
         root.launchDone(code, report(), kind)
         destroy()
       }
@@ -2554,6 +2609,7 @@ BarWidget {
   // leaving it to be noticed: in the panel, in the log and as a desktop
   // notice (counts only; names and folders stay out of process arguments).
   function launchDone(code, text, kind) {
+    root.launchEndedAt = Date.now()
     var lines = String(text).trim().split("\n")
     var sum = null
     try { sum = JSON.parse(lines[lines.length - 1]) } catch (e) { sum = null }
@@ -2636,6 +2692,10 @@ BarWidget {
     var p = root.pendingProfile
     root.pendingProfile = null
     if (p === null) return
+    if (p.auto === true) {
+      root.finishAutoSave(p, text, code)
+      return
+    }
     var deck = root.readDeck(text, code, p.ids)
     if (deck === null) {
       // Nothing saved; a profile of the same name keeps its apps.
@@ -2668,10 +2728,130 @@ BarWidget {
     profileNameField.text = ""
   }
 
-  // Workspaces 1-10 that have windows right now.
+  // ---- Auto-save ----
+  // Every five minutes, and a little after you leave a workspace, the cards
+  // that have apps are saved as the profile "Auto-save" (their apps,
+  // folders, the programs in their terminals, window places), so a crash,
+  // a reboot or a closed app never costs the setup. It only runs when the
+  // apps changed, and writes only when the saved result differs. Older
+  // versions are in the daily settings backup. Settings > Auto-save turns
+  // it off.
+  readonly property string autoSaveName: "Auto-save"
+  readonly property bool autoSave: String(root.setting("autoSave", true)) !== "false"
+  property string autoSaveSig: ""
+  property double autoSaveAt: 0
+  property string autoSaveNotice: ""
+  property double launchEndedAt: 0
+  property int roomsLaunching: 0
+  // Once per session the Auto-save found at start is kept aside as
+  // "Auto-save (before)" before the first new save replaces it, so a fresh
+  // start after a crash or reboot can't wipe what it exists to bring back.
+  property bool autoSaveKeptAside: false
+  readonly property string autoSaveBeforeName: "Auto-save (before)"
+
+  // Which apps are on which cards (classes only: titles change all the
+  // time). Unchanged since the last save: nothing to save.
+  function windowSignature(ids) {
+    var parts = []
+    for (var i = 0; i < ids.length; i++) {
+      var t = root.toplevelsOf(ids[i])
+      var cls = []
+      for (var j = 0; j < t.length; j++) cls.push(String((t[j].wayland ? t[j].wayland.appId : "") || (t[j].lastIpcObject || {})["class"] || ""))
+      cls.sort()
+      parts.push(ids[i] + ":" + cls.join(","))
+    }
+    return parts.join(";")
+  }
+
+  function autoSaveNow(force) {
+    if (!root.autoSave || !root.bar || profileCapture.running || root.pendingProfile !== null) return
+    // Not while apps are being opened, nor in the minute after: a room or
+    // profile half-way open is not a setup worth keeping.
+    if (root.profileBusy || root.roomsLaunching > 0 || Date.now() - root.launchEndedAt < 60 * 1000) {
+      autoSaveSoon.restart()
+      return
+    }
+    var ids = root.displayIds.filter(function(id) { return root.toplevelsOf(id).length > 0 })
+      .slice(0, root.maxProfileRooms)
+    if (ids.length === 0) return
+    var sig = root.windowSignature(ids)
+    // Folders and terminal programs change without a window changing: at
+    // least every half hour anyway.
+    if (!force && sig === root.autoSaveSig && Date.now() - root.autoSaveAt < 30 * 60 * 1000) return
+    root.autoSaveSig = sig
+    root.autoSaveAt = Date.now()
+    root.pendingProfile = { name: root.autoSaveName, ids: ids, rooms: ids.map(root.cardAsRoom), auto: true }
+    profileCapture.command = [root.roomScript, "capture-deck"].concat(ids.map(String))
+    profileCapture.running = true
+  }
+
+  function finishAutoSave(p, text, code) {
+    var deck = root.readDeck(text, code, p.ids)
+    if (deck === null) {
+      root.logLine("auto-save: couldn't read the open apps (exit " + code + "), nothing saved")
+      root.autoSaveSig = ""
+      return
+    }
+    for (var i = 0; i < p.ids.length; i++) p.rooms[i].apps = deck[String(p.ids[i])].slice(0, 30)
+    var old = root.profileNamed(root.autoSaveName)
+    var when = Qt.formatTime(new Date(), "hh:mm")
+    // A profile of yours with that name is never written over.
+    if (old !== null && old.auto !== true) {
+      root.autoSaveNotice = "Not saved: a profile of yours is called \u201c" + root.autoSaveName + "\u201d. Rename it to use Auto-save."
+      return
+    }
+    if (old !== null && root.stableText(old.rooms) === root.stableText(p.rooms)) {
+      root.autoSaveNotice = "Auto-saved " + when + " (no change)"
+      root.autoSaveKeptAside = true
+      return
+    }
+    var keepAside = old !== null && !root.autoSaveKeptAside
+    var before = root.profileNamed(root.autoSaveBeforeName)
+    if (keepAside && before !== null && before.auto !== true) keepAside = false
+    var list = root.profiles.filter(function(q) {
+      return !root.sameName(q.name, root.autoSaveName) && !(keepAside && root.sameName(q.name, root.autoSaveBeforeName))
+    })
+    if (list.length + (keepAside ? 2 : 1) > root.maxProfiles) {
+      root.autoSaveNotice = "Auto-save needs a free profile slot (" + root.maxProfiles + " in use)."
+      return
+    }
+    // Read from this computer's own windows just now: on record.
+    root.confirmCommands(p.rooms)
+    if (keepAside) list.push({ name: root.autoSaveBeforeName, auto: true, rooms: old.rooms })
+    root.autoSaveKeptAside = true
+    list.push({ name: root.autoSaveName, auto: true, rooms: p.rooms })
+    root.persistProfiles(list)
+    root.autoSaveNotice = "Auto-saved " + when + ": " + p.rooms.length + (p.rooms.length === 1 ? " card" : " cards")
+  }
+
+  Timer {
+    id: autoSaveTick
+    interval: 5 * 60 * 1000
+    repeat: true
+    running: root.autoSave && root.bar !== null
+    onTriggered: root.autoSaveNow(false)
+  }
+
+  // Leaving a workspace: save a little later, once the switch has settled.
+  Timer {
+    id: autoSaveSoon
+    interval: 15000
+    onTriggered: root.autoSaveNow(false)
+  }
+
+  Connections {
+    target: Hyprland
+    function onFocusedWorkspaceChanged() { if (root.autoSave) autoSaveSoon.restart() }
+  }
+
+  // Workspaces with a card id that have windows right now.
   function busyIds() {
     var out = []
-    for (var n = 1; n <= 10; n++) {
+    var values = Hyprland.workspaces.values
+    var seen = {}
+    for (var v = 0; v < values.length; v++) seen[values[v].id] = true
+    for (var n = 1; n <= root.maxWorkspace; n++) {
+      if (!seen[n]) continue
       if (root.toplevelsOf(n).length > 0) out.push(n)
     }
     return out
@@ -2723,7 +2903,7 @@ BarWidget {
     var slots = root.profileSlots(p)
     var busy = root.otherBusyIds(p)
     var free = []
-    for (var n = 1; n <= 10; n++) {
+    for (var n = 1; n <= root.maxWorkspace; n++) {
       if (busy.indexOf(n) === -1 && slots.indexOf(n) === -1) free.push(n)
     }
     var need = slots.filter(function(x) { return x < 0 }).length
@@ -2759,9 +2939,12 @@ BarWidget {
       if (/^#[0-9a-fA-F]{6}$/.test(String(room.color || ""))) entry.color = String(room.color)
       if (Object.keys(entry).length > 0) labels[String(ids[i])] = entry
     }
+    // Hide what would otherwise stay on the bar: the 1-5 baseline and the
+    // cards shown now. Anything else above 5 falls off by itself.
     var hidden = []
-    for (var h = 1; h <= 10; h++) {
-      if (order.indexOf(h) === -1) hidden.push(h)
+    var shown = [1, 2, 3, 4, 5].concat(root.displayIds)
+    for (var h = 0; h < shown.length; h++) {
+      if (order.indexOf(shown[h]) === -1 && hidden.indexOf(shown[h]) === -1) hidden.push(shown[h])
     }
 
     if (others !== "keep" && busy.length > 0) {
@@ -3236,10 +3419,10 @@ BarWidget {
     var ids = root.workspaceIds()
     var used = {}
     for (var i = 0; i < ids.length; i++) used[ids[i]] = true
-    for (var n = 1; n <= 10; n++) {
+    for (var n = 1; n <= root.maxWorkspace; n++) {
       if (!used[n]) return n
     }
-    return ids.length > 0 ? Math.max.apply(null, ids) + 1 : 1
+    return root.maxWorkspace + 1
   }
 
 
@@ -3489,7 +3672,7 @@ BarWidget {
             width: parent.width
             text: root.previewId < 0 ? ""
               : (root.customName(root.previewId)
-                || "Workspace " + (root.previewId === 10 ? "0" : String(root.previewId)))
+                || "Workspace " + String(root.previewId))
             color: root.previewFg
             font.family: root.previewFont
             font.pixelSize: Style.font.body
@@ -3829,6 +4012,25 @@ BarWidget {
     }
   }
 
+  // The active card's mark, drawn in ink that contrasts with what is under
+  // it (the theme's text, or black/white on a filled card), so it shows on
+  // every theme whatever the card's own colour: brackets on the two sharp
+  // corners and a notch on the left edge.
+  component ActiveMarks: Item {
+    id: marks
+    property bool shown: false
+    property color ink: Commons.Color.foreground
+    readonly property real arm: Math.max(Style.space(6), Math.round(height * 0.32))
+    readonly property real thick: Math.max(2, Math.round(Style.spaceReal(2)))
+    visible: shown
+    z: 2
+
+    Rectangle { x: parent.width - marks.arm - 1; y: 1; width: marks.arm; height: marks.thick; color: marks.ink }
+    Rectangle { x: parent.width - marks.thick - 1; y: 1; width: marks.thick; height: marks.arm; color: marks.ink }
+    Rectangle { x: 1; y: parent.height - marks.thick - 1; width: marks.arm; height: marks.thick; color: marks.ink }
+    Rectangle { x: 1; y: parent.height - marks.arm - 1; width: marks.thick; height: marks.arm; color: marks.ink }
+  }
+
   FontMetrics {
     id: labelMetrics
     font.family: Style.font.family
@@ -3851,12 +4053,21 @@ BarWidget {
   //     compact chip showing just its emoji, icon or number.
   property real fitRoom: Infinity
   readonly property bool stackOverflow: String(root.setting("overflow", "stack")) !== "shrink"
-  readonly property real stackW: Style.space(40)
+  // Room for the chip at its widest: an eight-line colour strip, a two-digit
+  // count and the roller. Nothing here may depend on which cards are
+  // stacked, since that is worked out from this width.
+  readonly property real stackW: {
+    var unit = Math.max(2, Math.round(Style.spaceReal(2)))
+    var gap = Math.max(1, Math.round(Style.spaceReal(1.5)))
+    var strip = 7 * (unit + gap) + 2 * unit
+    var rollerW = root.displayIds.length > 10 ? Math.max(6, Math.round(Style.spaceReal(6))) + Style.space(3) : 0
+    return Math.ceil(Math.max(Style.space(40), strip + Style.space(4) + labelMetrics.advanceWidth("99") + rollerW + 2 * root.cardPad))
+  }
   // With more cards than this, every card goes into the stack and the chip
   // shows the active one (0: only the cards that don't fit are stacked).
   readonly property int stackAfter: {
     var n = Number(root.setting("stackAfter", 0))
-    return isFinite(n) && n > 0 ? Math.min(10, Math.floor(n)) : 0
+    return isFinite(n) && n > 0 ? Math.min(root.maxWorkspace, Math.floor(n)) : 0
   }
 
   function isModuleSlot(item) {
@@ -4137,8 +4348,19 @@ BarWidget {
     return root.customName(id) !== "" ? root.customName(id) : (root.hasMark(id) ? "" : "Workspace " + root.numberLabel(id))
   }
   readonly property real stackGap: Style.space(4)
-  readonly property real stackCountW: Math.ceil(labelMetrics.advanceWidth(String(root.stackIds.length)))
-    + (root.stackAll ? Style.space(10) : 0)
+  // The chip's count: how many cards wait inside, or, once every card is in
+  // the stack, where the active one is ("7/12").
+  readonly property string stackCountText: {
+    if (root.stackAll && root.stackActiveId >= 0)
+      return (root.displayIds.indexOf(root.stackActiveId) + 1) + "/" + root.displayIds.length
+    return String(root.stackIds.length)
+  }
+  // More than ten cards: the chip wears a little scroll wheel, the sign that
+  // the list behind it scrolls.
+  readonly property bool manyCards: root.displayIds.length > 10
+  readonly property real rollerW: root.manyCards ? Math.max(6, Math.round(Style.spaceReal(6))) + Style.space(3) : 0
+  readonly property real stackCountW: Math.ceil(labelMetrics.advanceWidth(root.stackCountText))
+    + (root.stackAll ? Style.space(10) : 0) + root.rollerW
   // `stackW` is what the fit reserves for the chip; this is what it takes.
   readonly property real stackChipW: {
     var id = root.stackActiveId
@@ -5883,6 +6105,21 @@ BarWidget {
         color: Commons.Color.accent
       }
 
+      Toggle {
+        width: parent.width
+        label: "Auto-save"
+        description: (root.autoSave
+          ? "Every 5 minutes and when you leave a workspace, cards with apps are saved as \u201c" + root.autoSaveName + "\u201d: apps, folders, terminal programs, window places"
+          : "Off: only what you save yourself is kept")
+          + (root.autoSave && root.autoSaveNotice !== "" ? ". " + root.autoSaveNotice : "")
+        checked: root.autoSave
+        onClicked: {
+          root.saveSetting("autoSave", !root.autoSave, true)
+          // The setting is written a moment later: save once it is on.
+          if (!root.autoSave) autoSaveSoon.restart()
+        }
+      }
+
       SectionTitle { text: "Save the bar as a profile" }
 
       BodyText {
@@ -6098,7 +6335,7 @@ BarWidget {
         text: "\u2022 Click a card to go to it. Hover it to see its windows; click one to focus it.\n" +
           "\u2022 Drag a card to reorder. Drag a window onto a card to move it there.\n" +
           "\u2022 Scroll over the bar or swipe with 3 fingers for the next or previous card.\n" +
-          "\u2022 Cards that don't fit wait in the stack chip (a little deck with a count) before +. Click it to fan them out; click one to go there, right-click to edit it, the arrow puts it first on the bar. Drag a card onto the chip to put it in the stack. Settings can stack every card once there are more than a number you pick.\n" +
+          "\u2022 Cards that don't fit wait in the stack chip (a strip of their colours and a count) before +. Past ten cards a little scroll wheel shows on it. Click it to open the list: type to jump to a card by name or number, scroll (the ruler on the side shows where you are), or switch to the grid. Click one to go there, right-click to edit it, the arrow puts it first on the bar. Drag a card onto the chip to put it in the stack. Settings can stack every card once there are more than a number you pick. Up to 99 cards.\n" +
           "\u2022 + opens a new workspace. Right-click + for this panel."
       }
 
@@ -6123,7 +6360,8 @@ BarWidget {
         text: "\u2022 Open a room from the Rooms tab to get its card and apps back.\n" +
           "\u2022 Saving again under the same name updates the room.\n" +
           "\u2022 Commands shows everything a room or profile starts, in full. One whose commands weren't saved or confirmed on this computer (from an imported file, a restored backup, or a version before 1.21.3) shows that list and asks before it first runs.\n" +
-          "\u2022 Rooms reopen apps in the same folders, not their contents: Files windows and terminals come back in the folder they were in (a terminal as a fresh shell), browsers open a new window."
+          "\u2022 Rooms reopen apps in the same folders: Files windows and terminals come back in the folder they were in. A terminal that was running a program asks, in the terminal, whether to run it again (Claude Code comes back to the same conversation). Floating windows go back to their place and size. Browsers open a new window.\n" +
+          "\u2022 Auto-save (Profiles tab) keeps your cards with apps as the profile \u201cAuto-save\u201d, every 5 minutes and after you leave a workspace."
       }
 
       SectionTitle { topPadding: Style.space(4); text: "Profiles" }
@@ -6241,7 +6479,7 @@ BarWidget {
           { q: "Does deleting a card close my apps?",
             a: "Only if you choose \u201cClose apps & delete\u201d. Otherwise the windows move to the card you pick." },
           { q: "A room didn't bring back my tabs or files.",
-            a: "Rooms reopen the apps, not what was inside them. Browsers restore their own tabs if set to." },
+            a: "Rooms reopen the apps in their folders, and a terminal offers to run its program again; what was open inside an app (tabs, documents) is the app's own to restore. Browsers restore their tabs if set to." },
           { q: "Why can't I click Open on my profile?",
             a: "It says On: the profile is already open, so it's locked to avoid a second copy. It says Opening\u2026: its apps are still starting." },
           { q: "I closed an app inside a profile card. How do I get it back?",
@@ -6563,7 +6801,7 @@ BarWidget {
         readonly property bool hasMark: emoji !== "" || iconSrc !== ""
         readonly property bool named: !root.vertical && root.customName(modelData) !== ""
         readonly property string tintHex: root.customColor(modelData)
-        readonly property color tint: tintHex !== "" ? tintHex : Commons.Color.accent
+        readonly property color tint: root.safeTint(tintHex !== "" ? tintHex : Commons.Color.accent)
         text: root.cardLabel(modelData)
         labelVisible: false
         tooltipText: root.previewId >= 0 ? ""
@@ -6706,13 +6944,15 @@ BarWidget {
           : focused ? Util.alpha(tint, 0.22)
           : tintHex !== "" ? Util.alpha(tint, occupied ? 0.18 : 0.08)
           : Util.alpha(root.barFg, occupied ? 0.12 : 0.06)
-        readonly property color plateStroke: solid ? Qt.lighter(tint, 1.3)
+        // The active card's frame is drawn in the bar's foreground, not its
+        // own colour: it must show on every theme and every card colour.
+        readonly property color plateStroke: solid ? Util.alpha(root.barFg, 0.95)
           : attention ? button.activeColor
           : focused ? Util.alpha(tint, 0.95)
           : tintHex !== "" ? Util.alpha(tint, occupied ? 0.7 : 0.4)
           : Util.alpha(root.barFg, occupied ? 0.5 : 0.28)
         readonly property color bracketColor: solid ? onTint
-          : focused ? tint
+          : focused ? root.barFg
           : Util.alpha(root.barFg, 0.7)
 
         Shape {
@@ -6946,7 +7186,7 @@ BarWidget {
         return false
       }
       readonly property string tintHex: focused ? root.customColor(root.stackActiveId) : ""
-      readonly property color tint: tintHex !== "" ? tintHex : Commons.Color.accent
+      readonly property color tint: root.safeTint(tintHex !== "" ? tintHex : Commons.Color.accent)
       readonly property bool solid: focused && root.solidActive
       readonly property color onTint: root.contrastOn(tint)
       readonly property color ink: solid ? onTint
@@ -6983,7 +7223,7 @@ BarWidget {
 
         ShapePath {
           strokeWidth: stackBtn.solid ? 2 : 1
-          strokeColor: stackBtn.solid ? Qt.lighter(stackBtn.tint, 1.3)
+          strokeColor: stackBtn.solid ? Util.alpha(root.barFg, 0.95)
             : stackBtn.attention ? stackBtn.activeColor
             : stackBtn.focused ? Util.alpha(stackBtn.tint, 0.95)
             : Util.alpha(root.barFg, root.stackOpen ? 0.8 : (root.stackOccupied ? 0.5 : 0.28))
@@ -7021,29 +7261,30 @@ BarWidget {
         anchors.centerIn: parent
         spacing: root.stackGap
 
-        // A little deck of three cards, or the active card's emoji or icon
-        // (and its name, once every card is in the stack).
-        Item {
+        // A colour strip, one line per card inside (the active one taller and
+        // wider), or the active card's emoji or icon (and its name, once every
+        // card is in the stack).
+        Row {
           id: deck
           visible: stackBtn.emoji === "" && stackBtn.iconSrc === "" && root.stackLabel === ""
           anchors.verticalCenter: parent.verticalCenter
+          spacing: Math.max(1, Math.round(Style.spaceReal(1.5)))
           readonly property real unit: Math.max(2, Math.round(Style.spaceReal(2)))
-          width: unit * 6
-          height: unit * 5
+          height: unit * 6
 
           Repeater {
-            model: 3
+            model: root.stackIds.slice(0, 8)
 
             Rectangle {
-              required property int index
-              x: (2 - index) * deck.unit
-              y: index * deck.unit
-              width: deck.unit * 4
-              height: deck.unit * 3
-              radius: 1
-              color: index === 2 ? stackBtn.ink : "transparent"
-              border.width: 1
-              border.color: Util.alpha(stackBtn.ink, index === 2 ? 1 : (index === 1 ? 0.75 : 0.45))
+              required property int modelData
+              readonly property bool here: modelData === root.stackActiveId
+              readonly property string hex: root.customColor(modelData)
+              anchors.bottom: parent.bottom
+              width: here ? deck.unit * 2 : deck.unit
+              height: here ? deck.height : deck.unit * 4
+              color: hex !== "" ? root.safeTint(hex) : Util.alpha(stackBtn.ink, here ? 1 : 0.55)
+              border.width: here && stackBtn.solid ? 1 : 0
+              border.color: stackBtn.onTint
             }
           }
         }
@@ -7067,11 +7308,36 @@ BarWidget {
           radius: height / 2
           color: root.stackAll ? Util.alpha(stackBtn.ink, 0.2) : "transparent"
 
+          // The roller: a mouse wheel drawn in the chip's ink.
+          Rectangle {
+            id: roller
+            visible: root.manyCards
+            anchors.left: parent.left
+            anchors.leftMargin: root.stackAll ? Style.space(5) : 0
+            anchors.verticalCenter: parent.verticalCenter
+            width: Math.max(6, Math.round(Style.spaceReal(6)))
+            height: Math.round(width * 1.55)
+            radius: width / 2
+            color: "transparent"
+            border.width: Math.max(1, Math.round(Style.spaceReal(1.2)))
+            border.color: stackBtn.ink
+
+            Rectangle {
+              anchors.horizontalCenter: parent.horizontalCenter
+              y: Math.round(parent.height * 0.2)
+              width: Math.max(1, Math.round(Style.spaceReal(1.2)))
+              height: Math.round(parent.height * 0.28)
+              color: stackBtn.ink
+            }
+          }
+
           Text {
             id: stackCount
             textFormat: Text.PlainText
-            anchors.centerIn: parent
-            text: String(root.stackIds.length)
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.right: parent.right
+            anchors.rightMargin: root.stackAll ? Style.space(5) : 0
+            text: root.stackCountText
             color: stackBtn.ink
             font.family: Style.font.family
             font.pixelSize: Style.font.subtitle
@@ -7118,10 +7384,9 @@ BarWidget {
           return
         }
         var nid = root.nextWorkspaceId()
-        if (nid > 10) {
-          // Cards are workspaces 1-10; an eleventh would never get one.
+        if (nid > root.maxWorkspace) {
           Quickshell.execDetached(["notify-send", "-a", "HUD Workspaces", "HUD Workspaces",
-            "All ten workspaces have a card. Delete one to add another."])
+            "All " + root.maxWorkspace + " workspaces have a card. Delete one to add another."])
           return
         }
         if (root.hiddenSet[nid]) root.unhideWorkspace(nid)
@@ -7130,226 +7395,767 @@ BarWidget {
     }
   }
 
-  // The stack fanned out: one row per stacked card, dealt in one after the
+  // ---- The stack panel ----
+  // Type-to-jump: the search in the stack panel looks through every card,
+  // not only the stacked ones. Empty: the panel lists the stack as before.
+  property string jumpQuery: ""
+  property int jumpIndex: 0
+  // The arrow keys were used: show which row Enter goes to.
+  property bool jumpKeyed: false
+  readonly property bool jumping: root.jumpQuery.trim() !== ""
+  readonly property var jumpIds: {
+    var q = root.jumpQuery.trim().toLowerCase()
+    if (q === "") return root.stackIds
+    var out = []
+    for (var i = 0; i < root.displayIds.length; i++) {
+      var id = root.displayIds[i]
+      var name = (root.customName(id) !== "" ? root.customName(id) : "Workspace " + id).toLowerCase()
+      if (name.indexOf(q) !== -1 || String(id) === q) out.push(id)
+    }
+    return out
+  }
+  onJumpIdsChanged: if (root.jumpIndex >= root.jumpIds.length) root.jumpIndex = Math.max(0, root.jumpIds.length - 1)
+  // List or grid (large tiles, two to a row); kept in the widget's settings.
+  readonly property bool stackGridView: String(root.setting("stackView", "list")) === "grid"
+  // Rows the list shows before it scrolls.
+  readonly property int stackMaxRows: 9
+  readonly property real stackRailW: Style.space(10)
+  readonly property real stackTileH: Style.space(62)
+  readonly property real stackPanelW: Math.max(Style.space(300),
+    root.stackRowW + root.chipH + Style.space(6) + root.stackRailW + Style.space(8) + Style.space(28))
+
+  function pickStackCard(id, edit) {
+    root.stackOpen = false
+    if (edit) root.startRename(id, stackBtn)
+    else root.focusWorkspace(id)
+  }
+
+  function stepJump(delta) {
+    var n = root.jumpIds.length
+    if (n === 0) return
+    root.jumpKeyed = true
+    var cols = root.stackGridView ? 2 : 1
+    root.jumpIndex = Math.max(0, Math.min(n - 1, root.jumpIndex + delta * cols))
+    root.showStackRow(root.jumpIndex)
+  }
+
+  // Scroll the list or grid so row/tile `i` is in view.
+  function showStackRow(i) {
+    var step = root.stackGridView ? root.stackTileH + Style.space(6) : root.stackStep
+    var rowAt = root.stackGridView ? Math.floor(i / 2) * step : i * step
+    var h = stackFlick.height
+    if (rowAt < stackFlick.contentY) stackFlick.contentY = rowAt
+    else if (rowAt + step - Style.space(6) > stackFlick.contentY + h)
+      stackFlick.contentY = Math.min(Math.max(0, stackFlick.contentHeight - h), rowAt + step - Style.space(6) - h)
+  }
+
+  // The stack as a panel: one row per stacked card, dealt in one after the
   // other from the chip. Click a row to go there, drag it up or down to
   // reorder, right-click to edit it, the arrow moves it to the front of the
-  // bar. Click-mode PopupCard, so a click anywhere else closes it.
-  PopupCard {
+  // bar. Type to find any card; arrows and Enter go there. Past nine rows
+  // the list scrolls, with a ruler beside it that shows where you are. A
+  // KeyboardPanel, not a PopupCard: a popup never takes the keyboard.
+  KeyboardPanel {
     id: stackCard
     anchorItem: stackBtn
     owner: stackOwner
     bar: root.bar
     open: root.stackOpen && root.hasStack
-    contentWidth: stackCard.fittedContentWidth(root.stackRowW + root.chipH + Style.space(6)
-      + 2 * stackCard.padding + Style.space(8))
-    contentHeight: stackCard.fittedContentHeight(stackColumn.implicitHeight)
+    focusTarget: jumpField
+    contentWidth: stackCard.fittedContentWidth(root.stackPanelW)
+    contentHeight: stackCard.fittedContentHeight(stackPanel.implicitHeight)
+
+    onOpenChanged: {
+      if (!open) return
+      jumpField.text = ""
+      root.jumpQuery = ""
+      root.jumpKeyed = false
+      var here = root.jumpIds.indexOf(root.stackActiveId)
+      root.jumpIndex = Math.max(0, here)
+      stackFlick.contentY = 0
+      if (here >= 0) Qt.callLater(function() { root.showStackRow(here) })
+    }
 
     Column {
-      id: stackColumn
-      anchors.fill: parent
-      spacing: Style.space(6)
+      id: stackPanel
+      width: parent.width
+      spacing: Style.space(8)
 
-      Repeater {
-        model: root.stackIds
+      // Search line, where-am-I counter and the list/grid switch.
+      Item {
+        width: parent.width
+        height: Style.space(30)
 
-        Item {
-          id: stackRow
-          required property int modelData
-          required property int index
+        Shape {
+          id: jumpBox
+          width: parent.width - viewSwitch.width - Style.space(8)
+          height: parent.height
 
-          readonly property var workspace: root.workspaceById(modelData)
-          readonly property bool occupied: workspace !== null && workspace.toplevels.values.length > 0
-          readonly property bool focused: Hyprland.focusedWorkspace !== null && Hyprland.focusedWorkspace.id === modelData
-          readonly property string tintHex: root.customColor(modelData)
-          readonly property color tint: tintHex !== "" ? tintHex : Commons.Color.accent
-          readonly property bool solid: focused && root.solidActive
-          readonly property bool attention: root.urgentIds.indexOf(modelData) !== -1
-          readonly property color onTint: root.contrastOn(tint)
-          readonly property bool hovered: stackRowMouse.containsMouse
-          // 0 → 1 as the row is dealt in: each row fades in and settles
-          // down from the chip a beat after the one above it.
-          property real reveal: 1
-          // Held and carried by a drag, or stepping aside for the held row.
-          readonly property bool held: root.stackHeld === stackRow.index
-          readonly property real shift: held ? root.stackCarry : root.stackShift(stackRow.index)
-          property real shown: shift
-          Behavior on shown {
-            enabled: !stackRow.held || root.stackSettling
-            NumberAnimation { duration: Style.duration(150); easing.type: Easing.OutCubic }
+          ShapePath {
+            strokeWidth: 1
+            strokeColor: jumpField.activeFocus ? Util.alpha(Commons.Color.popups.text, 0.6) : Util.alpha(Commons.Color.popups.text, 0.25)
+            fillColor: Util.alpha(Commons.Color.popups.text, 0.05)
+            PathSvg { path: root.panelPath(jumpBox.width, jumpBox.height) }
           }
 
-          width: stackColumn.width
-          height: root.chipH
-          z: held ? 1 : 0
-          opacity: reveal
-          scale: 0.97 + 0.03 * reveal
-          transformOrigin: Item.Top
-          transform: Translate {
-            y: (1 - stackRow.reveal) * -Style.space(8) + stackRow.shown
+          Text {
+            id: jumpGlyph
+            textFormat: Text.PlainText
+            x: Style.space(9)
+            anchors.verticalCenter: parent.verticalCenter
+            text: "\u2315"
+            color: Util.alpha(Commons.Color.popups.text, 0.6)
+            font.family: Style.font.family
+            font.pixelSize: Style.font.body
+            renderType: Text.NativeRendering
           }
 
-          function deal() {
-            fanIn.stop()
-            stackRow.reveal = 0
-            fanIn.restart()
-          }
-
-          SequentialAnimation {
-            id: fanIn
-            PauseAnimation { duration: Style.duration(Math.min(stackRow.index, 4) * 25) }
-            NumberAnimation {
-              target: stackRow
-              property: "reveal"
-              to: 1
-              duration: Style.duration(180)
-              easing.type: Easing.Bezier
-              easing.bezierCurve: Style.easeOut
+          FilterInput {
+            id: jumpField
+            keyHandler: jumpKeys
+            x: jumpGlyph.x + jumpGlyph.width + Style.space(6)
+            width: jumpCount.x - x - Style.space(6)
+            anchors.verticalCenter: parent.verticalCenter
+            color: Commons.Color.popups.text
+            font.family: Style.font.family
+            font.pixelSize: Style.font.body
+            maximumLength: 40
+            onTextChanged: {
+              root.jumpQuery = text
+              root.jumpIndex = 0
+              stackFlick.contentY = 0
             }
           }
 
-          Connections {
-            target: root
-            function onStackOpenChanged() { if (root.stackOpen) stackRow.deal() }
+          Text {
+            textFormat: Text.PlainText
+            visible: jumpField.text === ""
+            x: jumpField.x
+            anchors.verticalCenter: parent.verticalCenter
+            text: "Type to jump"
+            color: Util.alpha(Commons.Color.popups.text, 0.45)
+            font.family: Style.font.family
+            font.pixelSize: Style.font.body
+            renderType: Text.NativeRendering
           }
 
-          Item {
-            id: plate
-            width: parent.width - root.chipH - Style.space(6)
-            height: parent.height
+          // "7 / 12": where the active card sits among all of them.
+          Text {
+            id: jumpCount
+            textFormat: Text.PlainText
+            anchors.right: parent.right
+            anchors.rightMargin: Style.space(9)
+            anchors.verticalCenter: parent.verticalCenter
+            readonly property int at: Hyprland.focusedWorkspace !== null
+              ? root.displayIds.indexOf(Hyprland.focusedWorkspace.id) : -1
+            text: root.jumping ? root.jumpIds.length + " found"
+              : (at >= 0 ? (at + 1) + " / " : "") + root.displayIds.length
+            color: Util.alpha(Commons.Color.popups.text, 0.6)
+            font.family: Style.font.family
+            font.pixelSize: Style.font.bodySmall !== undefined ? Style.font.bodySmall : Style.font.body
+            renderType: Text.NativeRendering
+          }
+        }
 
-            Component.onCompleted: if (root.stackOpen && !root.stackNoDeal) stackRow.deal()
+        // List / grid.
+        Row {
+          id: viewSwitch
+          anchors.right: parent.right
+          anchors.verticalCenter: parent.verticalCenter
+          spacing: Style.space(2)
 
-            Shape {
-              anchors.fill: parent
-
-              ShapePath {
-                strokeWidth: stackRow.solid || stackRow.held ? 2 : 1
-                strokeColor: stackRow.held && !stackRow.solid ? Commons.Color.accent
-                  : stackRow.attention ? Commons.Color.urgent
-                  : stackRow.solid ? Qt.lighter(stackRow.tint, 1.3)
-                  : stackRow.focused ? Util.alpha(stackRow.tint, 0.95)
-                  : stackRow.tintHex !== "" ? Util.alpha(stackRow.tint, stackRow.hovered ? 1 : (stackRow.occupied ? 0.7 : 0.4))
-                  : Util.alpha(Commons.Color.foreground, stackRow.hovered ? 0.85 : (stackRow.occupied ? 0.5 : 0.28))
-                fillColor: stackRow.solid ? Util.alpha(stackRow.tint, 0.92)
-                  : stackRow.focused ? Util.alpha(stackRow.tint, 0.22)
-                  : stackRow.tintHex !== "" ? Util.alpha(stackRow.tint, stackRow.hovered ? 0.26 : (stackRow.occupied ? 0.18 : 0.08))
-                  : Util.alpha(Commons.Color.foreground, stackRow.hovered ? 0.18 : (stackRow.occupied ? 0.12 : 0.06))
-                PathSvg { path: root.panelPath(plate.width, plate.height) }
-              }
-            }
-
-            CardLabel {
-              x: root.cardPad
-              anchors.verticalCenter: parent.verticalCenter
-              emoji: root.customEmoji(stackRow.modelData)
-              icon: root.iconUrl(root.customIcon(stackRow.modelData))
-              iconTint: root.customIconTint(stackRow.modelData)
-              label: root.customName(stackRow.modelData) !== "" ? root.customName(stackRow.modelData)
-                : "Workspace " + root.numberLabel(stackRow.modelData)
-              maxWidth: plate.width - 2 * root.cardPad
-              labelColor: stackRow.solid ? stackRow.onTint
-                : stackRow.focused ? stackRow.tint
-                : stackRow.tintHex !== "" ? Util.alpha(stackRow.tint, stackRow.occupied ? 1 : 0.6)
-                : Util.alpha(Commons.Color.foreground, stackRow.occupied ? 1 : 0.6)
-              opacity: hasMark && !stackRow.occupied && !stackRow.focused ? 0.6 : 1
-            }
+          Repeater {
+            model: ["list", "grid"]
 
             Rectangle {
-              visible: stackRow.occupied || stackRow.focused
-              anchors {
-                horizontalCenter: parent.horizontalCenter
-                bottom: parent.bottom
-                bottomMargin: stackRow.focused ? 2 : 3
-              }
-              width: Math.max(6, Math.floor(parent.width * (stackRow.focused ? 0.4 : 0.3)))
-              height: stackRow.focused ? 2 : 1.5
-              color: stackRow.focused ? (stackRow.solid ? stackRow.onTint : stackRow.tint)
-                : Util.alpha(Commons.Color.foreground, 0.7)
-            }
+              id: viewBtn
+              required property string modelData
+              readonly property bool on: (modelData === "grid") === root.stackGridView
+              width: Style.space(28)
+              height: Style.space(28)
+              color: on ? Util.alpha(Commons.Color.accent, 0.22) : (viewMouse.containsMouse ? Util.alpha(Commons.Color.popups.text, 0.1) : "transparent")
+              border.width: 1
+              border.color: on ? Commons.Color.accent : Util.alpha(Commons.Color.popups.text, 0.25)
 
-            // Click goes there; press and move past a few pixels picks the
-            // row up instead (no click then). Positions are read in the
-            // list's coordinates, which the carried row doesn't move.
-            MouseArea {
-              id: stackRowMouse
-              property real pressY: 0
-              property bool dragging: false
-              anchors.fill: parent
-              hoverEnabled: true
-              preventStealing: true
-              acceptedButtons: Qt.LeftButton | Qt.RightButton
-              cursorShape: dragging ? Qt.ClosedHandCursor : Qt.PointingHandCursor
-              onPressed: function(mouse) {
-                dragging = false
-                if (mouse.button === Qt.LeftButton) pressY = mapToItem(stackColumn, mouse.x, mouse.y).y
-              }
-              onPositionChanged: function(mouse) {
-                if (!pressed || !(mouse.buttons & Qt.LeftButton) || root.stackSettling) return
-                var dy = mapToItem(stackColumn, mouse.x, mouse.y).y - pressY
-                if (!dragging) {
-                  if (Math.abs(dy) < Style.space(4) || root.stackIds.length < 2) return
-                  dragging = true
-                  root.holdStackRow(stackRow.index)
+              // Three bars, or four squares, drawn in the panel's ink.
+              Grid {
+                anchors.centerIn: parent
+                columns: viewBtn.modelData === "grid" ? 2 : 1
+                spacing: Math.max(1, Math.round(Style.spaceReal(2)))
+
+                Repeater {
+                  model: viewBtn.modelData === "grid" ? 4 : 3
+
+                  Rectangle {
+                    width: viewBtn.modelData === "grid" ? Style.space(5) : Style.space(12)
+                    height: viewBtn.modelData === "grid" ? Style.space(5) : Math.max(2, Math.round(Style.spaceReal(2)))
+                    color: viewBtn.on ? Commons.Color.accent : Util.alpha(Commons.Color.popups.text, 0.7)
+                  }
                 }
-                root.carryStackRow(dy)
               }
-              onReleased: if (dragging && stackRow.held) root.dropStackRow()
-              onCanceled: {
-                if (dragging && stackRow.held) root.cancelStackDrag()
-                dragging = false
-              }
-              onClicked: function(mouse) {
-                if (dragging) {
-                  dragging = false
-                  return
+
+              MouseArea {
+                id: viewMouse
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: {
+                  if (!viewBtn.on) root.saveSetting("stackView", viewBtn.modelData)
+                  stackFlick.contentY = 0
+                  jumpField.forceActiveFocus()
                 }
-                var id = stackRow.modelData
-                root.stackOpen = false
-                if (mouse.button === Qt.RightButton) root.startRename(id, stackBtn)
-                else root.focusWorkspace(id)
               }
             }
           }
+        }
+      }
 
-          // Move this card to the front of the bar.
-          Rectangle {
-            anchors.right: parent.right
-            width: root.chipH
-            height: root.chipH
-            radius: Style.space(4)
-            color: frontMouse.containsMouse ? Util.alpha(Commons.Color.accent, 0.22) : "transparent"
-            border.width: 1
-            border.color: frontMouse.containsMouse ? Commons.Color.accent : Util.alpha(Commons.Color.foreground, 0.25)
-
-            Text {
-              textFormat: Text.PlainText
-              anchors.centerIn: parent
-              text: root.bar && root.bar.position === "bottom" ? "↓" : "↑"
-              color: frontMouse.containsMouse ? Commons.Color.accent : Commons.Color.foreground
-              font.family: Style.font.family
-              font.pixelSize: Style.font.body
-              font.bold: true
-              renderType: Text.NativeRendering
-            }
-
-            MouseArea {
-              id: frontMouse
-              anchors.fill: parent
-              hoverEnabled: true
-              cursorShape: Qt.PointingHandCursor
-              onClicked: root.moveToFront(stackRow.modelData)
-            }
+      // Arrow keys move through the rows, Enter goes there, Escape closes.
+      Item {
+        id: jumpKeys
+        width: 0
+        height: 0
+        Keys.onPressed: function(event) {
+          if (event.key === Qt.Key_Down || (event.key === Qt.Key_Tab && !(event.modifiers & Qt.ShiftModifier))) {
+            root.stepJump(1)
+            event.accepted = true
+          } else if (event.key === Qt.Key_Up || event.key === Qt.Key_Backtab) {
+            root.stepJump(-1)
+            event.accepted = true
+          } else if (root.stackGridView && event.key === Qt.Key_Right) {
+            root.jumpKeyed = true
+            root.jumpIndex = Math.min(root.jumpIds.length - 1, root.jumpIndex + 1)
+            root.showStackRow(root.jumpIndex)
+            event.accepted = true
+          } else if (root.stackGridView && event.key === Qt.Key_Left) {
+            root.jumpKeyed = true
+            root.jumpIndex = Math.max(0, root.jumpIndex - 1)
+            root.showStackRow(root.jumpIndex)
+            event.accepted = true
+          } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+            if (root.jumpIds.length > 0) root.pickStackCard(root.jumpIds[Math.min(root.jumpIndex, root.jumpIds.length - 1)], false)
+            event.accepted = true
+          } else if (event.key === Qt.Key_Escape) {
+            if (jumpField.text !== "") jumpField.text = ""
+            else root.stackOpen = false
+            event.accepted = true
           }
         }
       }
 
       Text {
         textFormat: Text.PlainText
+        visible: root.jumping && root.jumpIds.length === 0
+        width: parent.width
+        text: "No card called \u201c" + root.jumpQuery.trim() + "\u201d"
+        color: Util.alpha(Commons.Color.popups.text, 0.6)
+        font.family: Style.font.family
+        font.pixelSize: Style.font.body
+        elide: Text.ElideRight
+        renderType: Text.NativeRendering
+      }
+
+      Item {
+        id: stackBody
+        visible: root.jumpIds.length > 0
+        width: parent.width
+        readonly property real fullH: root.stackGridView
+          ? Math.ceil(root.jumpIds.length / 2) * (root.stackTileH + Style.space(6)) - Style.space(6) + 2
+          : root.jumpIds.length * root.stackStep - Style.space(6)
+        readonly property real maxH: root.stackGridView
+          ? 5 * (root.stackTileH + Style.space(6)) - Style.space(6)
+          : root.stackMaxRows * root.stackStep - Style.space(6)
+        readonly property bool scrolls: fullH > maxH + 1
+        height: Math.max(0, Math.min(fullH, maxH))
+
+        Flickable {
+          id: stackFlick
+          anchors.fill: parent
+          anchors.rightMargin: stackBody.scrolls ? root.stackRailW + Style.space(6) : 0
+          clip: true
+          contentWidth: width
+          contentHeight: stackBody.fullH
+          boundsBehavior: Flickable.StopAtBounds
+          interactive: root.stackHeld < 0
+          flickableDirection: Flickable.VerticalFlick
+
+          WheelScroll {
+            flickable: stackFlick
+            stepHeight: root.stackStep
+          }
+
+          Column {
+            id: stackColumn
+            visible: !root.stackGridView
+            width: stackFlick.width
+            spacing: Style.space(6)
+
+            Repeater {
+              model: root.stackGridView ? [] : root.jumpIds
+
+            Item {
+              id: stackRow
+              required property int modelData
+              required property int index
+
+              readonly property var workspace: root.workspaceById(modelData)
+              readonly property bool occupied: workspace !== null && workspace.toplevels.values.length > 0
+              readonly property bool focused: Hyprland.focusedWorkspace !== null && Hyprland.focusedWorkspace.id === modelData
+              readonly property string tintHex: root.customColor(modelData)
+              readonly property color tint: root.safeTint(tintHex !== "" ? tintHex : Commons.Color.accent)
+              readonly property bool solid: focused && root.solidActive
+              readonly property bool attention: root.urgentIds.indexOf(modelData) !== -1
+              readonly property color onTint: root.contrastOn(tint)
+              readonly property bool hovered: stackRowMouse.containsMouse
+              // The row the arrow keys are on (Enter goes there).
+              readonly property bool picked: root.jumpIndex === stackRow.index && (root.jumping || root.jumpKeyed)
+              // 0 → 1 as the row is dealt in: each row fades in and settles
+              // down from the chip a beat after the one above it.
+              property real reveal: 1
+              // Held and carried by a drag, or stepping aside for the held row.
+              readonly property bool held: root.stackHeld === stackRow.index
+              readonly property real shift: held ? root.stackCarry : root.stackShift(stackRow.index)
+              property real shown: shift
+              Behavior on shown {
+                enabled: !stackRow.held || root.stackSettling
+                NumberAnimation { duration: Style.duration(150); easing.type: Easing.OutCubic }
+              }
+
+              width: stackColumn.width
+              // Searching: no front arrow, so the plate takes the whole row.
+              readonly property real plateW: root.jumping ? width : width - root.chipH - Style.space(6)
+              height: root.chipH
+              z: held ? 1 : 0
+              opacity: reveal
+              scale: 0.97 + 0.03 * reveal
+              transformOrigin: Item.Top
+              transform: Translate {
+                y: (1 - stackRow.reveal) * -Style.space(8) + stackRow.shown
+              }
+
+              function deal() {
+                fanIn.stop()
+                stackRow.reveal = 0
+                fanIn.restart()
+              }
+
+              SequentialAnimation {
+                id: fanIn
+                PauseAnimation { duration: Style.duration(Math.min(stackRow.index, 4) * 25) }
+                NumberAnimation {
+                  target: stackRow
+                  property: "reveal"
+                  to: 1
+                  duration: Style.duration(180)
+                  easing.type: Easing.Bezier
+                  easing.bezierCurve: Style.easeOut
+                }
+              }
+
+              Connections {
+                target: root
+                function onStackOpenChanged() { if (root.stackOpen) stackRow.deal() }
+              }
+
+              Item {
+                id: plate
+                width: stackRow.plateW
+                height: parent.height
+
+                Component.onCompleted: if (root.stackOpen && !root.stackNoDeal) stackRow.deal()
+
+                Shape {
+                  anchors.fill: parent
+
+                  ShapePath {
+                    strokeWidth: stackRow.solid || stackRow.held || stackRow.picked ? 2 : 1
+                    strokeColor: stackRow.held && !stackRow.solid ? Commons.Color.accent
+                      : stackRow.picked ? Commons.Color.popups.text
+                      : stackRow.attention ? Commons.Color.urgent
+                      : stackRow.solid ? Util.alpha(Commons.Color.popups.text, 0.95)
+                      : stackRow.focused ? Util.alpha(stackRow.tint, 0.95)
+                      : stackRow.tintHex !== "" ? Util.alpha(stackRow.tint, stackRow.hovered ? 1 : (stackRow.occupied ? 0.7 : 0.4))
+                      : Util.alpha(Commons.Color.foreground, stackRow.hovered ? 0.85 : (stackRow.occupied ? 0.5 : 0.28))
+                    fillColor: stackRow.solid ? Util.alpha(stackRow.tint, 0.92)
+                      : stackRow.focused ? Util.alpha(stackRow.tint, 0.22)
+                      : stackRow.tintHex !== "" ? Util.alpha(stackRow.tint, stackRow.hovered || stackRow.picked ? 0.2 : (stackRow.occupied ? 0.1 : 0.05))
+                      : Util.alpha(Commons.Color.popups.text, stackRow.hovered || stackRow.picked ? 0.14 : (stackRow.occupied ? 0.07 : 0.03))
+                    PathSvg { path: root.panelPath(plate.width, plate.height) }
+                  }
+                }
+
+                // The card's colour as a stripe down its left edge (below the
+                // cut corner), so a row reads as its card at a glance.
+                Rectangle {
+                  visible: !stackRow.solid
+                  x: 0
+                  y: root.panelCut(plate.width, plate.height) + 1
+                  width: 2
+                  height: plate.height - y
+                  color: stackRow.tintHex !== "" ? stackRow.tint : Util.alpha(Commons.Color.popups.text, 0.35)
+                }
+
+                ActiveMarks {
+                  anchors.fill: parent
+                  shown: stackRow.focused
+                  ink: stackRow.solid ? stackRow.onTint : Commons.Color.popups.text
+                }
+
+                CardLabel {
+                  x: root.cardPad + Style.space(2)
+                  anchors.verticalCenter: parent.verticalCenter
+                  emoji: root.customEmoji(stackRow.modelData)
+                  icon: root.iconUrl(root.customIcon(stackRow.modelData))
+                  iconTint: root.customIconTint(stackRow.modelData)
+                  label: root.customName(stackRow.modelData) !== "" ? root.customName(stackRow.modelData)
+                    : "Workspace " + root.numberLabel(stackRow.modelData)
+                  maxWidth: plate.width - 2 * root.cardPad - Style.space(2) - rowNumber.width - Style.space(4)
+                  emojiPixelSize: root.emojiSize + 2
+                  labelColor: stackRow.solid ? stackRow.onTint
+                    : stackRow.focused ? stackRow.tint
+                    : stackRow.tintHex !== "" ? Util.alpha(stackRow.tint, stackRow.occupied ? 1 : 0.6)
+                    : Util.alpha(Commons.Color.popups.text, stackRow.occupied ? 1 : 0.6)
+                  opacity: hasMark && !stackRow.occupied && !stackRow.focused ? 0.6 : 1
+                }
+
+                Text {
+                  id: rowNumber
+                  textFormat: Text.PlainText
+                  anchors.right: parent.right
+                  anchors.rightMargin: root.cardPad
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: String(stackRow.modelData)
+                  color: stackRow.solid ? Util.alpha(stackRow.onTint, 0.75) : Util.alpha(Commons.Color.popups.text, 0.45)
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.bodySmall !== undefined ? Style.font.bodySmall : Style.font.body
+                  renderType: Text.NativeRendering
+                }
+
+                Rectangle {
+                  visible: stackRow.occupied || stackRow.focused
+                  anchors {
+                    horizontalCenter: parent.horizontalCenter
+                    bottom: parent.bottom
+                    bottomMargin: stackRow.focused ? 2 : 3
+                  }
+                  width: Math.max(6, Math.floor(parent.width * (stackRow.focused ? 0.4 : 0.3)))
+                  height: stackRow.focused ? 2 : 1.5
+                  color: stackRow.focused ? (stackRow.solid ? stackRow.onTint : stackRow.tint)
+                    : Util.alpha(Commons.Color.foreground, 0.7)
+                }
+
+                // Click goes there; press and move past a few pixels picks the
+                // row up instead (no click then). Positions are read in the
+                // list's coordinates, which the carried row doesn't move.
+                MouseArea {
+                  id: stackRowMouse
+                  property real pressY: 0
+                  property bool dragging: false
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  preventStealing: true
+                  acceptedButtons: Qt.LeftButton | Qt.RightButton
+                  cursorShape: dragging ? Qt.ClosedHandCursor : Qt.PointingHandCursor
+                  onPressed: function(mouse) {
+                    dragging = false
+                    if (mouse.button === Qt.LeftButton) pressY = mapToItem(stackColumn, mouse.x, mouse.y).y
+                  }
+                  onPositionChanged: function(mouse) {
+                    if (!pressed || !(mouse.buttons & Qt.LeftButton) || root.stackSettling) return
+                    var dy = mapToItem(stackColumn, mouse.x, mouse.y).y - pressY
+                    if (!dragging) {
+                      // Reordering works on the plain list, not on search results.
+                      if (root.jumping || Math.abs(dy) < Style.space(4) || root.stackIds.length < 2) return
+                      dragging = true
+                      root.holdStackRow(stackRow.index)
+                    }
+                    root.carryStackRow(dy)
+                  }
+                  onReleased: if (dragging && stackRow.held) root.dropStackRow()
+                  onCanceled: {
+                    if (dragging && stackRow.held) root.cancelStackDrag()
+                    dragging = false
+                  }
+                  onClicked: function(mouse) {
+                    if (dragging) {
+                      dragging = false
+                      return
+                    }
+                    root.pickStackCard(stackRow.modelData, mouse.button === Qt.RightButton)
+                  }
+                }
+              }
+
+              // Move this card to the front of the bar.
+              Rectangle {
+                anchors.right: parent.right
+                width: root.chipH
+                height: root.chipH
+                radius: Style.space(4)
+                visible: !root.jumping
+                color: frontMouse.containsMouse ? Util.alpha(Commons.Color.accent, 0.22) : "transparent"
+                border.width: 1
+                border.color: frontMouse.containsMouse ? Commons.Color.accent : Util.alpha(Commons.Color.popups.text, 0.25)
+
+                Text {
+                  textFormat: Text.PlainText
+                  anchors.centerIn: parent
+                  text: root.bar && root.bar.position === "bottom" ? "↓" : "↑"
+                  color: frontMouse.containsMouse ? Commons.Color.accent : Commons.Color.popups.text
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.body
+                  font.bold: true
+                  renderType: Text.NativeRendering
+                }
+
+                MouseArea {
+                  id: frontMouse
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: root.moveToFront(stackRow.modelData)
+                }
+              }
+            }
+            }
+          }
+
+          // Grid: two tiles to a row, the mark large, the name under it.
+          Grid {
+            id: stackGrid
+            visible: root.stackGridView
+            // Inset by a pixel: the tiles' outline would be cut by the clip.
+            x: 1
+            y: 1
+            width: stackFlick.width - 2
+            columns: 2
+            spacing: Style.space(6)
+
+            Repeater {
+              model: root.stackGridView ? root.jumpIds : []
+
+              Item {
+                id: tile
+                required property int modelData
+                required property int index
+                readonly property var workspace: root.workspaceById(modelData)
+                readonly property bool occupied: workspace !== null && workspace.toplevels.values.length > 0
+                readonly property bool focused: Hyprland.focusedWorkspace !== null && Hyprland.focusedWorkspace.id === modelData
+                readonly property string tintHex: root.customColor(modelData)
+                readonly property color tint: root.safeTint(tintHex !== "" ? tintHex : Commons.Color.accent)
+                readonly property bool solid: focused && root.solidActive
+                readonly property color onTint: root.contrastOn(tint)
+                readonly property bool picked: root.jumpIndex === tile.index && (root.jumping || root.jumpKeyed)
+                readonly property color ink: solid ? onTint
+                  : focused ? tint
+                  : tintHex !== "" ? Util.alpha(tint, occupied ? 1 : 0.7)
+                  : Util.alpha(Commons.Color.popups.text, occupied ? 1 : 0.7)
+                width: (stackGrid.width - stackGrid.spacing) / 2
+                height: root.stackTileH
+
+                Shape {
+                  anchors.fill: parent
+
+                  ShapePath {
+                    strokeWidth: tile.solid || tile.picked ? 2 : 1
+                    strokeColor: tile.picked ? Commons.Color.popups.text
+                      : tile.solid ? Util.alpha(Commons.Color.popups.text, 0.95)
+                      : tile.tintHex !== "" ? Util.alpha(tile.tint, gridTileMouse.containsMouse ? 1 : 0.45)
+                      : Util.alpha(Commons.Color.popups.text, gridTileMouse.containsMouse ? 0.7 : 0.25)
+                    fillColor: tile.solid ? Util.alpha(tile.tint, 0.92)
+                      : tile.focused ? Util.alpha(tile.tint, 0.22)
+                      : tile.tintHex !== "" ? Util.alpha(tile.tint, gridTileMouse.containsMouse ? 0.2 : 0.08)
+                      : Util.alpha(Commons.Color.popups.text, gridTileMouse.containsMouse ? 0.12 : 0.04)
+                    PathSvg { path: root.panelPath(tile.width, tile.height) }
+                  }
+                }
+
+                ActiveMarks {
+                  anchors.fill: parent
+                  shown: tile.focused
+                  ink: tile.solid ? tile.onTint : Commons.Color.popups.text
+                }
+
+                Text {
+                  textFormat: Text.PlainText
+                  anchors.right: parent.right
+                  anchors.rightMargin: Style.space(7)
+                  y: Style.space(5)
+                  text: String(tile.modelData)
+                  color: Util.alpha(tile.ink, 0.6)
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.bodySmall !== undefined ? Style.font.bodySmall : Style.font.body
+                  renderType: Text.NativeRendering
+                }
+
+                // The mark, large: the emoji, the icon, or the number.
+                Item {
+                  x: Style.space(9)
+                  y: Style.space(7)
+                  width: Style.space(26)
+                  height: Style.space(26)
+
+                  CardLabel {
+                    anchors.left: parent.left
+                    anchors.verticalCenter: parent.verticalCenter
+                    visible: root.hasMark(tile.modelData)
+                    emoji: root.customEmoji(tile.modelData)
+                    icon: root.iconUrl(root.customIcon(tile.modelData))
+                    iconTint: root.customIconTint(tile.modelData)
+                    emojiPixelSize: Style.space(22)
+                    labelColor: tile.ink
+                  }
+
+                  Text {
+                    textFormat: Text.PlainText
+                    visible: !root.hasMark(tile.modelData)
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: String(tile.modelData)
+                    color: tile.ink
+                    font.family: Style.font.family
+                    font.pixelSize: Style.space(20)
+                    font.bold: true
+                    renderType: Text.NativeRendering
+                  }
+                }
+
+                Text {
+                  textFormat: Text.PlainText
+                  x: Style.space(9)
+                  width: parent.width - 2 * Style.space(9) - Style.space(8)
+                  anchors.bottom: parent.bottom
+                  anchors.bottomMargin: Style.space(7)
+                  text: root.customName(tile.modelData) !== "" ? root.customName(tile.modelData) : "Workspace " + tile.modelData
+                  elide: Text.ElideRight
+                  color: tile.ink
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.body
+                  font.bold: true
+                  renderType: Text.NativeRendering
+                }
+
+                // Windows here: one small square each, up to three.
+                Row {
+                  anchors.right: parent.right
+                  anchors.bottom: parent.bottom
+                  anchors.rightMargin: Style.space(8)
+                  anchors.bottomMargin: Style.space(9)
+                  spacing: Style.space(2)
+
+                  Repeater {
+                    model: tile.workspace !== null ? Math.min(3, tile.workspace.toplevels.values.length) : 0
+
+                    Rectangle {
+                      width: Style.space(4)
+                      height: Style.space(4)
+                      color: tile.ink
+                    }
+                  }
+                }
+
+                MouseArea {
+                  id: gridTileMouse
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  acceptedButtons: Qt.LeftButton | Qt.RightButton
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: function(mouse) { root.pickStackCard(tile.modelData, mouse.button === Qt.RightButton) }
+                }
+              }
+            }
+          }
+        }
+
+        // Soft edges where more of the list is out of view.
+        Rectangle {
+          anchors.top: parent.top
+          width: stackFlick.width
+          height: Style.space(22)
+          visible: stackFlick.contentY > 1
+          gradient: Gradient {
+            GradientStop { position: 0; color: Commons.Color.popups.background }
+            GradientStop { position: 1; color: Util.alpha(Commons.Color.popups.background, 0) }
+          }
+        }
+        Rectangle {
+          anchors.bottom: parent.bottom
+          width: stackFlick.width
+          height: Style.space(28)
+          visible: stackFlick.contentY + stackFlick.height < stackFlick.contentHeight - 1
+          gradient: Gradient {
+            GradientStop { position: 0; color: Util.alpha(Commons.Color.popups.background, 0) }
+            GradientStop { position: 1; color: Commons.Color.popups.background }
+          }
+        }
+
+        // The ruler: one tick per card, brighter for the ones in view, the
+        // active card's the longest, in the accent. Click it to scroll there.
+        Item {
+          id: rail
+          visible: stackBody.scrolls
+          anchors.right: parent.right
+          width: root.stackRailW
+          height: parent.height
+
+          Repeater {
+            model: root.jumpIds.length
+
+            Rectangle {
+              required property int index
+              readonly property int id: root.jumpIds[index] !== undefined ? root.jumpIds[index] : -1
+              readonly property real at: (root.stackGridView ? Math.floor(index / 2) * (root.stackTileH + Style.space(6))
+                : index * root.stackStep)
+              readonly property bool inView: at + 1 >= stackFlick.contentY && at < stackFlick.contentY + stackFlick.height - 1
+              readonly property bool here: Hyprland.focusedWorkspace !== null && Hyprland.focusedWorkspace.id === id
+              anchors.right: parent.right
+              y: root.jumpIds.length < 2 ? 0 : Math.round(index / (root.jumpIds.length - 1) * (rail.height - height))
+              width: here ? rail.width : (inView ? rail.width * 0.7 : rail.width * 0.45)
+              height: here ? 3 : Math.max(1, Math.round(Style.spaceReal(1.5)))
+              color: here ? Commons.Color.accent
+                : Util.alpha(Commons.Color.popups.text, inView ? 0.7 : 0.25)
+            }
+          }
+
+          MouseArea {
+            anchors.fill: parent
+            cursorShape: Qt.PointingHandCursor
+            onClicked: function(mouse) {
+              var f = Math.max(0, Math.min(1, mouse.y / rail.height))
+              stackFlick.contentY = f * Math.max(0, stackFlick.contentHeight - stackFlick.height)
+            }
+          }
+        }
+      }
+
+      // How much is out of view, and the hints.
+      Text {
+        textFormat: Text.PlainText
+        visible: stackBody.visible && stackBody.scrolls
+        width: parent.width
+        readonly property int perRow: root.stackGridView ? 2 : 1
+        readonly property real step: root.stackGridView ? root.stackTileH + Style.space(6) : root.stackStep
+        readonly property int above: Math.min(root.jumpIds.length, Math.round(stackFlick.contentY / step) * perRow)
+        readonly property int below: Math.max(0, root.jumpIds.length - above
+          - Math.floor((stackFlick.height + Style.space(6)) / step) * perRow)
+        text: (below > 0 ? "\u25BE " + below + " more" : "") + (below > 0 && above > 0 ? " \u00B7 " : "")
+          + (above > 0 ? "\u25B4 " + above + " above" : "") + " \u00B7 scroll"
+        color: Commons.Color.accent
+        font.family: Style.font.family
+        font.pixelSize: Style.font.bodySmall !== undefined ? Style.font.bodySmall : Style.font.body
+        font.letterSpacing: 0.5
+        renderType: Text.NativeRendering
+      }
+
+      Text {
+        textFormat: Text.PlainText
         width: parent.width
         wrapMode: Text.WordWrap
-        text: "Click: go there · Drag: reorder · Right-click: edit · "
-          + (root.bar && root.bar.position === "bottom" ? "↓" : "↑") + (root.stackAll ? ": first in the list" : ": first on the bar")
-        color: Util.alpha(Commons.Color.foreground, 0.6)
+        text: root.jumping || root.stackGridView
+          ? "Type: find · \u2191\u2193 Enter: go there · Right-click: edit · Esc: close"
+          : "Click: go there · Drag: reorder · Right-click: edit · "
+            + (root.bar && root.bar.position === "bottom" ? "\u2193" : "\u2191") + (root.stackAll ? ": first in the list" : ": first on the bar")
+            + " · Type: jump"
+        color: Util.alpha(Commons.Color.popups.text, 0.6)
         font.family: Style.font.family
         font.pixelSize: Style.font.bodySmall !== undefined ? Style.font.bodySmall : Style.font.body
         renderType: Text.NativeRendering

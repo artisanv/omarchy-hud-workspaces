@@ -146,17 +146,17 @@ kept=$(jq -c '.kept // [] | if type == "string" then (try fromjson catch []) els
 if [[ -n ${HUD_TEST_LIVE:-} ]]; then
   live=$HUD_TEST_LIVE cur=${HUD_TEST_CUR:-1}
 else
-  live=$(hyprctl workspaces -j | jq -c '[.[].id | select(. > 0 and . <= 10)]')
+  live=$(hyprctl workspaces -j | jq -c '[.[].id | select(. > 0 and . <= 99)]')
   cur=$(hyprctl activeworkspace -j | jq '.id')
 fi
 
 mapfile -t ids < <(jq -n -r --argjson order "$order" --argjson live "$live" --argjson hidden "$hidden" --argjson kept "$kept" '
   def has($x): any(.[]; . == $x);
   def gone($x): ($live | has($x) | not);
-  [$order[] | (tonumber? // empty) | select(. == floor and . >= 1 and . <= 10)]
+  [$order[] | (tonumber? // empty) | select(. == floor and . >= 1 and . <= 99)]
   | reduce .[] as $x ([]; if has($x) or (($x > 5 or ($hidden | has($x))) and ($kept | has($x) | not) and gone($x)) then . else . + [$x] end)
   | reduce (1, 2, 3, 4, 5) as $x (.; if has($x) or (($hidden | has($x)) and gone($x)) then . else . + [$x] end)
-  | reduce ($live | sort[]) as $x (.; if has($x) then . else . + [$x] end)
+  | reduce ($live | map(select(type == "number" and . == floor and . >= 1 and . <= 99)) | sort[]) as $x (.; if has($x) then . else . + [$x] end)
   | .[]')
 
 # `ws-step order`: print the bar order (used by the tests).
@@ -225,7 +225,7 @@ force_dir=""
 case $mode in
   goto)
     target=${2:?usage: ws-step goto <id>}
-    [[ $target =~ ^[0-9]{1,2}$ ]] || { echo "usage: ws-step goto <id>" >&2; exit 2; }
+    [[ $target =~ ^[1-9][0-9]?$ ]] || { echo "usage: ws-step goto <id>" >&2; exit 2; }
     [[ $target == "$cur" ]] && exit 0
     tidx=$(index_of "$target")
     ;;
@@ -250,7 +250,7 @@ case $mode in
 esac
 [[ -z $target || $target == "$cur" ]] && exit 0
 
-# Workspaces not on the bar (e.g. 11+) get the direction-free style.
+# Workspaces not on the bar (e.g. 100+) get the direction-free style.
 if (( tidx >= 0 )); then
   switch_to "$tidx" "$force_dir"
 else

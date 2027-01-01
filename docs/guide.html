@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>HUD Workspaces 2.0 — Guide</title>
+<!-- Source of docs/HUD-Workspaces-Guide.pdf. Rebuild with:
+     chromium --headless --no-pdf-header-footer --print-to-pdf=docs/HUD-Workspaces-Guide.pdf docs/guide.html -->
+<style>
+  @page { size: A4; margin: 16mm 15mm 16mm 15mm; }
+  :root { --ink: #121416; --soft: #4a4f55; --line: #d9d6cc; --paper: #ffffff; --lime: #5A7508; --tint: #f4f3ee; --dark: #15171a; }
+  * { box-sizing: border-box; }
+  html { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  body { margin: 0; color: var(--ink); background: var(--paper); font: 10.2pt/1.5 "Adwaita Sans", "Noto Sans", sans-serif; }
+  h1, h2, h3, .mono, code, kbd { font-family: "JetBrainsMono NF", "JetBrains Mono", "DejaVu Sans Mono", monospace; }
+  h2 { font-size: 15pt; margin: 0 0 8pt; padding-top: 2pt; letter-spacing: -0.2pt; break-after: avoid; }
+  h2::before { content: ""; display: inline-block; width: 9pt; height: 9pt; margin-right: 8pt; background: var(--lime);
+    clip-path: polygon(0 0, 70% 0, 100% 30%, 100% 100%, 30% 100%, 0 70%); vertical-align: 1pt; }
+  h3 { font-size: 11pt; margin: 12pt 0 4pt; break-after: avoid; }
+  p { margin: 0 0 7pt; }
+  ul { margin: 0 0 8pt; padding-left: 14pt; }
+  li { margin: 0 0 3pt; }
+  code { font-size: 8.8pt; background: var(--tint); padding: 0.5pt 3pt; border: 0.5pt solid var(--line); }
+  pre { font: 8.6pt/1.45 "JetBrainsMono NF", monospace; background: var(--dark); color: #e8e6df; padding: 8pt 10pt; margin: 0 0 9pt;
+    clip-path: polygon(0 0, calc(100% - 8pt) 0, 100% 8pt, 100% 100%, 8pt 100%, 0 calc(100% - 8pt)); white-space: pre-wrap; }
+  kbd { font-size: 8.6pt; border: 0.6pt solid #9a968b; border-bottom-width: 1.4pt; padding: 0 3pt; background: #fff; }
+  table { border-collapse: collapse; width: 100%; margin: 2pt 0 10pt; font-size: 9.3pt; }
+  th, td { text-align: left; vertical-align: top; padding: 4pt 6pt; border-bottom: 0.5pt solid var(--line); }
+  th { font: 600 8.4pt "JetBrainsMono NF", monospace; color: var(--soft); text-transform: uppercase; letter-spacing: 0.4pt; }
+  td:first-child { white-space: nowrap; font-weight: 600; }
+  .page { break-after: page; }
+  .page:last-child { break-after: auto; }
+  .shot { display: block; max-width: 100%; border: 0.5pt solid #2a2d31; }
+  .figs { display: flex; gap: 10pt; align-items: flex-start; margin: 4pt 0 10pt; }
+  .figs figure { margin: 0; flex: 1; }
+  figcaption { font-size: 8.4pt; color: var(--soft); margin-top: 3pt; }
+  .note { background: var(--tint); border-left: 3pt solid var(--lime); padding: 6pt 9pt; margin: 4pt 0 10pt; font-size: 9.4pt; }
+  .cols { columns: 2; column-gap: 16pt; }
+  .cols > * { break-inside: avoid; }
+
+  /* Cover */
+  .cover { height: 263mm; display: flex; flex-direction: column; background: var(--dark); color: #eceae3; margin: -16mm -15mm 0;
+    padding: 22mm 18mm 16mm; }
+  .cover .kicker { font: 600 9pt "JetBrainsMono NF", monospace; letter-spacing: 2pt; color: #CCFF33; text-transform: uppercase; }
+  .cover h1 { font-size: 40pt; line-height: 1.02; margin: 8pt 0 6pt; letter-spacing: -1pt; }
+  .cover .sub { font-size: 12.5pt; color: #b9b6ad; max-width: 125mm; }
+  .cover .art { flex: 1; display: flex; align-items: center; justify-content: center; margin: 10mm 0 8mm; }
+  .cover .art img { max-height: 150mm; max-width: 100%; }
+  .cover .foot { display: flex; justify-content: space-between; align-items: end; font: 8.6pt "JetBrainsMono NF", monospace; color: #8d8a82; }
+  .cover .foot img { height: 16pt; }
+  .toc { margin-top: 4pt; }
+  .toc div { display: flex; gap: 8pt; padding: 3pt 0; border-bottom: 0.5pt dotted var(--line); }
+  .toc span:first-child { font-family: "JetBrainsMono NF", monospace; color: var(--lime); width: 18pt; }
+</style>
+</head>
+<body>
+
+<section class="page cover">
+  <div class="kicker">Omarchy shell plugin · Version 2.0.0</div>
+  <h1>HUD Workspaces</h1>
+  <div class="sub">Workspace cards for the Omarchy bar that you can name, colour, reorder and stack, with rooms that bring your apps back the way you left them.</div>
+  <div class="art"><img src="../preview.png" alt="HUD Workspaces 2.0"></div>
+  <div class="foot"><span>github.com/artisanv/omarchy-hud-workspaces<br>MIT licence · by Nasser Al-Ostath · 200bps.ai</span><img src="../assets/200bps-mark-lime.png" alt=""></div>
+</section>
+
+<section class="page">
+  <h2>Contents</h2>
+  <div class="toc">
+    <div><span>01</span><span>What's new in 2.0</span></div>
+    <div><span>02</span><span>Install and remove</span></div>
+    <div><span>03</span><span>On the bar</span></div>
+    <div><span>04</span><span>Many cards: the stack, search and grid</span></div>
+    <div><span>05</span><span>Colours in every theme</span></div>
+    <div><span>06</span><span>Rooms: apps, folders, terminal programs, window places</span></div>
+    <div><span>07</span><span>Auto-save and profiles</span></div>
+    <div><span>08</span><span>Privacy and safety</span></div>
+    <div><span>09</span><span>Settings, troubleshooting and help</span></div>
+  </div>
+
+  <h2 style="margin-top:18pt">01 · What's new in 2.0</h2>
+  <ul>
+    <li><b>Past ten workspaces.</b> Up to 99 cards. Card 10 is labelled <code>10</code>. The stack chip shows a strip of its cards' colours, a count, and a small scroll wheel once there are more than ten.</li>
+    <li><b>Type to jump.</b> Open the stack and type part of a card's name or its number; <kbd>Enter</kbd> goes there.</li>
+    <li><b>Scrolling list with a ruler</b>, and a <b>grid view</b> with large icons.</li>
+    <li><b>Readable colours in any theme.</b> Card colours are adjusted to at least 3:1 contrast against the theme's background; the active card gets corner marks in the best-contrast ink.</li>
+    <li><b>Terminals come back to what they were doing.</b> A terminal's running program is saved with the room and offered again, with a question in the terminal before it runs. Claude Code resumes the same conversation.</li>
+    <li><b>Window places.</b> Floating windows reopen at their place and size.</li>
+    <li><b>Auto-save.</b> Your cards with apps are kept as the profile “Auto-save”, only when something changed.</li>
+    <li><b>Profiles hold up to 20 cards</b> (was 10).</li>
+  </ul>
+  <div class="note">Requires Omarchy 4 (Hyprland Lua config) and <code>jq</code>, <code>hyprctl</code> and <code>python3</code> on <code>PATH</code>. Tested with Omarchy 4.6, Hyprland 0.56 and 0.57, Quickshell 0.3, Qt 6.11.</div>
+</section>
+
+<section class="page">
+  <h2>02 · Install and remove</h2>
+  <h3>From git (recommended)</h3>
+  <pre>omarchy plugin add https://github.com/artisanv/omarchy-hud-workspaces.git --enable</pre>
+  <h3>From the release zip</h3>
+  <ol>
+    <li>Copy the folder to <code>~/.config/omarchy/plugins/swordfish.workspaces/</code> (the folder name and the <code>id</code> in <code>manifest.json</code> must both be <code>swordfish.workspaces</code>).</li>
+    <li>Check the download and make the scripts executable:
+      <pre>sha256sum -c swordfish-hud-workspaces-v2.0.0.zip.sha256
+chmod +x ~/.config/omarchy/plugins/swordfish.workspaces/ws-*</pre></li>
+    <li>Put the widget on the bar: <code>omarchy bar put swordfish.workspaces</code></li>
+    <li>Restart the shell: <code>omarchy restart shell</code></li>
+    <li>Optional: right-click <b>+</b> → <b>Setup</b> → <b>Hyprland integration</b> → <b>Install</b>, so Super+number and the 3-finger swipe follow the bar and windows can be dropped on cards. Every changed file is copied first and checked after the reload; if anything is off, the copies are put back.</li>
+  </ol>
+  <h3>Remove</h3>
+  <ol>
+    <li>Setup → Hyprland integration → <b>Remove</b> (or <code>ws-setup remove</code>).</li>
+    <li>In <code>~/.config/omarchy/shell.json</code>, change the bar entry <code>"id": "swordfish.workspaces"</code> back to <code>"id": "omarchy.workspaces"</code>. Export your settings first if you might come back.</li>
+    <li>Delete <code>~/.config/omarchy/plugins/swordfish.workspaces/</code> and run <code>omarchy restart shell</code>. Optionally delete <code>~/.config/omarchy/hud-workspaces/</code> (backups), <code>~/.config/omarchy/hud-icons/</code> (your icons) and <code>~/.local/state/hud-workspaces/</code> (log and the record of confirmed commands).</li>
+  </ol>
+
+  <h2 style="margin-top:14pt">03 · On the bar</h2>
+  <img class="shot" src="../assets/screenshot-bar.png" alt="Named cards on the bar" style="margin-bottom:8pt">
+  <table>
+    <tr><th>Action</th><th>What it does</th></tr>
+    <tr><td>Click a card</td><td>Go to that workspace. Hover it to see its windows; click one to focus it.</td></tr>
+    <tr><td>Drag a card</td><td>Reorder. Scroll, swipe, Super+number and the transition direction follow the order you see.</td></tr>
+    <tr><td>Double-click a card</td><td>Card editor: name, emoji or your own icon, colour; Close…, Delete…, Save as room.</td></tr>
+    <tr><td>Super+drag a window</td><td>Drop it on a card to move it there.</td></tr>
+    <tr><td><b>+</b> / right-click <b>+</b></td><td>A new workspace / the panel: Settings, Rooms, Profiles, Setup, How to use, About.</td></tr>
+    <tr><td><kbd>Super</kbd>+<kbd>1</kbd>…<kbd>0</kbd></td><td>The 1st…10th card on the bar (with the Hyprland integration installed).</td></tr>
+  </table>
+</section>
+
+<section class="page">
+  <h2>04 · Many cards: the stack, search and grid</h2>
+  <p>Cards only use the room up to the next thing on the bar. When they don't all fit, the rest wait in the <b>stack chip</b> just before <b>+</b>: a strip of their colours (the active one taller) and a count. Past ten cards a small scroll wheel appears on it; while every card is in the chip the count reads like <code>7/13</code>.</p>
+  <img class="shot" src="../assets/screenshot-stack-chip.png" alt="The stack chip with 13 cards" style="width:62%;margin-bottom:9pt">
+  <div class="figs">
+    <figure><img class="shot" src="../screenshots/screenshot-10.png" alt="List"><figcaption>List: scrolls past nine cards; the ruler on the right marks every card.</figcaption></figure>
+    <figure><img class="shot" src="../screenshots/screenshot-11.png" alt="Grid"><figcaption>Grid: two columns of large tiles with the window count.</figcaption></figure>
+    <figure><img class="shot" src="../screenshots/screenshot-12.png" alt="Type to jump"><figcaption>Type to jump: “viz” finds two cards.</figcaption></figure>
+  </div>
+  <table>
+    <tr><th>In the stack</th><th>What it does</th></tr>
+    <tr><td>Type</td><td>Narrows the list to cards whose name or number matches. <code>2 found</code> says how many.</td></tr>
+    <tr><td><kbd>↑</kbd> <kbd>↓</kbd> (<kbd>←</kbd> <kbd>→</kbd> in the grid)</td><td>Move the pick. <kbd>Enter</kbd> goes to it.</td></tr>
+    <tr><td><kbd>Esc</kbd></td><td>Clears the search; pressed again, closes the stack.</td></tr>
+    <tr><td>Click / right-click</td><td>Go there / edit the card. <b>↑</b> moves it first on the bar.</td></tr>
+    <tr><td>Drag up or down</td><td>Arrange the stack by hand (list view, not while searching).</td></tr>
+    <tr><td>Ruler</td><td>Brighter marks are in view, the accent mark is the card you're on. Click it to scroll there.</td></tr>
+    <tr><td>List / grid buttons</td><td>Switch views. Remembered.</td></tr>
+  </table>
+</section>
+
+<section class="page">
+  <h2>05 · Colours in every theme</h2>
+  <p>A colour you pick for a card can be close to your theme's background, like a yellow on a light theme or a deep blue on a dark one. HUD Workspaces measures the contrast and, when it is under 3:1, lifts the colour toward white on dark themes or deepens it toward black on light themes, in small steps, until it reads. Your saved colour is never changed; only how it is drawn.</p>
+  <ul>
+    <li>Text on the active (filled) card is black or white, whichever contrasts more with the fill.</li>
+    <li>The active card carries corner marks in that same ink, so it stands out even when its colour is close to the bar's.</li>
+  </ul>
+  <img class="shot" src="../screenshots/screenshot-13.png" alt="Catppuccin Latte, Hackerman and Tokyo Night">
+  <figcaption>The same cards in Catppuccin Latte, Hackerman and Tokyo Night.</figcaption>
+</section>
+
+<section class="page">
+  <h2>06 · Rooms</h2>
+  <p>A room is a card (name, emoji, colour) plus the apps that were open on it. Save one from the card editor (<b>Save as room</b>); open it from right-click <b>+</b> → <b>Rooms</b>. It gets the next free workspace and its apps start there.</p>
+  <table>
+    <tr><th>App</th><th>How it comes back</th></tr>
+    <tr><td>Terminal</td><td>In the folder it was in. If it was running a program, the terminal shows the command and asks <b>Run it again? [y/N]</b>. <kbd>y</kbd> runs it; anything else, Enter too, doesn't. Either way you're left in your shell, and <kbd>Ctrl</kbd>+<kbd>C</kbd> stops the program, not the terminal. A program that isn't installed any more is reported, not run.</td></tr>
+    <tr><td>Claude Code</td><td>Saved as <code>claude --resume &lt;session&gt;</code>: you return to the same conversation.</td></tr>
+    <tr><td>Files (Folio, Nautilus)</td><td>A new window at the folder each window was showing.</td></tr>
+    <tr><td>Browser</td><td>A new window. Tabs are the browser's to restore (“Continue where you left off”).</td></tr>
+    <tr><td>Floating windows</td><td>Back to their place and size. Tiled windows come back in their order.</td></tr>
+    <tr><td>Flatpak apps</td><td>Reopened with <code>flatpak run</code>.</td></tr>
+  </table>
+  <img class="shot" src="../screenshots/screenshot-15.png" alt="A terminal asks before it runs its program again" style="margin-bottom:6pt">
+  <figcaption>A reopened terminal asks before anything runs.</figcaption>
+  <h3>Supported terminals</h3>
+  <p>foot, Alacritty, Ghostty, Kitty, Konsole, xterm, GNOME Terminal and Ptyxis. Other terminals reopen in their folder without the program. When two terminals of one app run the same program, which one is which can't be told, so neither is saved with it rather than guessing. A command line that looks like it holds a secret (password, token, key, a <code>user:password@</code> address…) is never saved.</p>
+  <h3>Commands are shown before they first run</h3>
+  <p><b>Commands</b> next to a room or profile lists everything it starts, in full, including the program each terminal will offer (“Then asks, in the terminal, to run: …”). A room or profile whose commands weren't saved or confirmed on this computer (an imported file, a restored backup) shows that list and asks before it first runs. The terminal program is part of that record: if it changes, you're asked again.</p>
+</section>
+
+<section class="page">
+  <h2>07 · Auto-save and profiles</h2>
+  <div class="figs">
+    <figure style="flex:1.1"><img class="shot" src="../screenshots/screenshot-14.png" alt="Auto-save"></figure>
+    <div style="flex:1">
+      <p><b>Auto-save</b> (Profiles tab, on by default) keeps the cards that have apps as the profile <b>Auto-save</b>: names, emoji, colours, apps, folders, terminal programs and window places.</p>
+      <ul>
+        <li>Runs every 5 minutes and 15 seconds after you switch workspace.</li>
+        <li>Reads your windows only when the set of apps changed (or half an hour passed), and writes only when the result differs.</li>
+        <li>The first save after the shell starts keeps the previous one aside as <b>Auto-save (before)</b>, so a fresh start after a crash never replaces what you want back. The daily backup (Setup → Backup) holds older ones.</li>
+        <li>Waits while a room or profile is opening, and for a minute after.</li>
+        <li>Read from your own windows, so it opens without asking.</li>
+      </ul>
+    </div>
+  </div>
+  <h3>Profiles</h3>
+  <p>A profile is a whole deck: up to 20 cards in bar order, each with its name, emoji or icon, colour and apps. Pick the cards in the Profiles tab, name it, <b>Save</b>. <b>Open</b> gives you exactly that bar back; if other cards still have apps open you choose to close those apps or keep those cards at the end. One profile is active at a time, and it can't be opened twice. <b>Reopen apps</b> starts only what's missing.</p>
+  <p>Rooms and profiles are never cleared by the fresh start after a reboot.</p>
+
+  <h2 style="margin-top:14pt">08 · Privacy and safety</h2>
+  <ul>
+    <li><b>No network.</b> The widget makes no network requests.</li>
+    <li><b>Nothing of a room on command lines.</b> Other local users can read process arguments (<code>ps</code>), so rooms reach <code>ws-room</code> on stdin, and an app's folder and command wait in a private file (<code>$XDG_RUNTIME_DIR/hud-workspaces/</code>, folder <code>700</code>, files <code>600</code>) that <code>ws-room spawn</code> reads and deletes. A terminal's program travels the same way (<code>ws-room resume</code>); the command line holds only the file's name.</li>
+    <li><b>What is read.</b> For a terminal: its own child processes in <code>/proc</code> (command line, folder, foreground process), and for Claude Code the session record of that running process (<code>~/.claude/sessions/&lt;pid&gt;.json</code>). Nothing else.</li>
+    <li><b>Private files.</b> Backups, exports, the log and the record of confirmed commands are readable only by you.</li>
+    <li><b>Text is only text.</b> Window titles and names are shown as plain text; markup never loads anything.</li>
+    <li><b>Bounded.</b> Up to 99 workspaces, 20 cards per profile, 30 apps per card, 64 words per saved program.</li>
+  </ul>
+</section>
+
+<section class="page">
+  <h2>09 · Settings, troubleshooting and help</h2>
+  <table>
+    <tr><th>Setting</th><th>What it does</th></tr>
+    <tr><td>Transition</td><td>Six styles, six motion curves, speed and distance, with a live preview.</td></tr>
+    <tr><td>Navigation</td><td>Natural swipe, wrap-around for swipe and scroll, keys follow the bar.</td></tr>
+    <tr><td>Bold active card</td><td>Fill the card you're on with its colour.</td></tr>
+    <tr><td>Stack cards that don't fit</td><td>Stack the rest, or shrink every card to a compact chip.</td></tr>
+    <tr><td>Stack every card after</td><td>With more cards than this, all of them go into one container.</td></tr>
+    <tr><td>Fresh start after reboot</td><td>Back to cards 1–5 after a restart (backed up first).</td></tr>
+    <tr><td>Auto-save</td><td>Profiles tab: keep your cards with apps as “Auto-save”.</td></tr>
+    <tr><td>Backup and restore</td><td>Setup tab: daily backups, Export, Import, Restore, Undo.</td></tr>
+  </table>
+  <h3>Troubleshooting</h3>
+  <table>
+    <tr><th>Problem</th><th>What to do</th></tr>
+    <tr><td>Something didn't open</td><td>The panel and a notification say so; details are in <code>~/.local/state/hud-workspaces/log</code>.</td></tr>
+    <tr><td>Super+number went back to normal</td><td>An update rewrote the Hyprland config: Setup → Hyprland integration → Re-apply.</td></tr>
+    <tr><td>A room says “Not confirmed”</td><td>Press Review…, read the list, then Run these commands. Once per room or profile.</td></tr>
+    <tr><td>A terminal didn't offer its program</td><td>Its terminal isn't one of the supported ones, the program was started by another shell, or two terminals ran the same program.</td></tr>
+    <tr><td>My tabs didn't come back</td><td>Tabs are the browser's to restore; turn on its session restore.</td></tr>
+  </table>
+  <h3>Command-line helpers</h3>
+  <pre>ws-step next|prev [--wrap]       step through cards in bar order
+ws-step goto &lt;id&gt; | slot &lt;n&gt;    a workspace / the n-th card
+ws-room capture &lt;ws&gt;           the apps on a workspace, as JSON
+ws-room preview - &lt; rooms.json what a launch would run (runs nothing)
+ws-settings backup|export|import|restore|undo
+ws-setup install|remove|status|reapply   the Hyprland integration</pre>
+  <div class="note">Source, issues and releases: <b>github.com/artisanv/omarchy-hud-workspaces</b>. MIT licence: free to use, change and share, as long as the credit stays.</div>
+</section>
+
+</body>
+</html>
